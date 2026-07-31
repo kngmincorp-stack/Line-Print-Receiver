@@ -37,7 +37,13 @@ LINEで画像を受信すると「保存 → カラー印刷 → 薬師丸用フ
 1. https://developers.line.biz/ でMessaging APIチャネル作成
 2. 「チャネル基本設定」→ Channel Secret を控える
 3. 「Messaging API設定」→ Channel Access Token（長期）を発行
-4. 「Webhookの利用」を **ON**、「応答メッセージ」は OFF 推奨
+4. 「Webhookの利用」を **ON**
+   - 「応答メッセージ」（LINEの自動応答）は **応答時間スケジュールで「営業時間外のみ」動作**にするのを推奨:
+     LINE Official Account Manager (https://manager.line.biz/) → 設定 → 応答設定 → 「応答時間」をONにして営業時間を設定
+   - 営業時間内 = 本アプリが画像に定型文返信 / 営業時間外 = LINEの応答メッセージが案内、と役割分担できる
+   - 終日ONのままだと、営業時間内は本アプリの定型文返信と二重に届く点だけ注意
+   - 夜間・休日に届いた画像も中継サーバーが24時間保持し、翌営業日のアプリ起動時に自動で保存・印刷される
+     （時間が経った受信への定型文返信はLINE仕様上送れないため、時間外の一次案内は応答メッセージが担う）
 5. **中継サーバーへ Channel Secret を投入**（1コマンド・初回のみ）:
    ```
    cd /d D:\temp\line-print-relay
