@@ -2,7 +2,7 @@
 
 このモジュールは I/O（ネットワーク・ファイル・印刷・GUI）を一切行わない。
 app.pyw から渡されたイベント/設定値のみで
-「処理対象か / 保存先 / 印刷部数 / 返信文 / 薬師丸送付要否」を決定する。
+「処理対象か / 保存先 / 印刷部数 / プリンター / 返信文」を決定する。
 unit test（tests/test_routing.py）の対象。
 
 ===========================================================================
@@ -29,7 +29,7 @@ adversarial シナリオ列挙（feedback-adversarial-pre-ship 準拠）
 【過小マッチ/欠落系】（設定が欠けていても止まらず、正しくフォールバックするケース）
   B1. 登録アカウントの保存先が "" → 全体（未登録用）保存先へフォールバック
   B2. 登録アカウントの保存先が空白のみ "  " → 同上（strip して判定）
-  B3. 薬師丸用フォルダ未設定 → 薬師丸送付のみスキップ、保存・印刷・返信は完走
+  B3. プリンター未設定・返信未設定でも 印刷→保存→返信計画が完走（v1.3.0で薬師丸機能は削除）
   B4. default_reply_message が "" → 未登録者へは返信しない。例外なし
   B5. userId 前後空白 " U123 " → strip して登録者と一致（登録者設定を適用）
   B6. 部数 0 → 1 に正規化
@@ -77,6 +77,15 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Optional
 
+# 祝日判定（v1.3.0）: jpholiday はオフライン動作・EXE同梱可。
+# import 失敗時は「非祝日扱い」フォールバック（例外は出さない）
+try:
+    import jpholiday as _jpholiday
+    HAS_JPHOLIDAY = True
+except ImportError:
+    _jpholiday = None
+    HAS_JPHOLIDAY = False
+
 
 # ---------------------------------------------------------------------------
 # データ構造
@@ -91,17 +100,22 @@ class RoutingDecision:
     save_folder: str             # 保存先。"" = 未設定（呼び出し側で最終フォールバック）
     copies: int                  # 印刷部数。常に >= 1
     reply_message: Optional[str] # None = 返信しない（空文字は返さない）
+    # v1.3.0 アカウント毎プリンター:
+    printer_name: str = ""       # 解決済み（個別→全体）。"" = OSデフォルト（printing側）
+    print_enabled: bool = True   # アカウント個別の印刷ON/OFF（未登録は常にTrue）
 
 
 @dataclass(frozen=True)
 class PipelinePlan:
-    """空設定の組み合わせに対する各工程の実行可否。例外を出さないことが契約。"""
+    """空設定の組み合わせに対する各工程の実行可否。例外を出さないことが契約。
+
+    v1.3.0 フロー変更: 工程順は 受信 → 印刷 → 保存 で終了。
+    印刷失敗でも保存は必ず実行（画像消失防止が最優先）。
+    """
     save_folder: str             # 保存先（"" = 呼び出し側フォールバック）
     copies: int
     do_print: bool               # 印刷工程を実行するか
     printer_name: str            # "" = OS デフォルトプリンター
-    do_yakushimaru: bool         # 薬師丸用フォルダへコピーするか
-    yakushimaru_folder: str
     reply_message: Optional[str] # None = 返信工程スキップ
 
 
@@ -249,6 +263,29 @@ def resolve_reply(raw_reply) -> Optional[str]:
     return text
 
 
+def coerce_bool(value, default=True) -> bool:
+    """config 手編集耐性のある bool 変換（v1.3.0 print_enabled 用）。
+
+    - bool → そのまま
+    - 文字列 "false"/"0"/"no"/"off"（大小・前後空白無視）→ False、その他の非空文字列 → True
+    - None / 空文字列 → default
+    - 数値 → bool(値)
+    - その他の型 → default
+    """
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if not s:
+            return default
+        return s not in ("false", "0", "no", "off")
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return default
+
+
 # ---------------------------------------------------------------------------
 # アカウント検索
 # ---------------------------------------------------------------------------
@@ -279,27 +316,52 @@ def find_account(accounts, user_id) -> Optional[dict]:
 def resolve_routing(user_id, accounts,
                     default_save_folder="",
                     default_copies=1,
-                    default_reply_message="") -> RoutingDecision:
-    """送信者 userId から (保存先, 印刷部数, 返信文) を決定する。
+                    default_reply_message="",
+                    default_printer_name="") -> RoutingDecision:
+    """送信者 userId から (保存先, 印刷部数, 返信文, プリンター, 印刷可否) を決定する。
 
     登録アカウント:
         - 保存先: アカウント個別。空なら全体保存先へフォールバック → B1, B2
         - 部数:   アカウント個別を正規化。不正ならデフォルト部数 → B9
         - 返信文: アカウント個別のみ。空なら送らない（デフォルトを流用しない → A10）
+        - プリンター(v1.3.0): アカウント個別 → 空なら全体設定 → それも空なら
+          ""（= printing 側で OS デフォルトへフォールバック）。
+          存在しないプリンター名でもここでは検証しない（印刷時に PrintError →
+          ログのみで保存・返信は継続。E10）
+        - 印刷可否(v1.3.0): アカウント個別の print_enabled（省略時 True）。
+          全体の印刷ON/OFFとの合成は plan_pipeline が行う
     未登録:
-        - 保存先: 全体保存先
-        - 部数:   デフォルト部数
-        - 返信文: 全体デフォルト返信文（空なら送らない → B4）
+        - 保存先: 全体保存先 / 部数: デフォルト部数 / 返信文: 全体デフォルト → B4
+        - プリンター: 全体設定のみ（登録アカウントの個別設定が漏れない → E5）
+        - 印刷可否: 常に True（全体スイッチのみに従う）
+
+    【v1.3.0 アカウント毎プリンター adversarial シナリオ】
+      過剰マッチ系:
+        E1. 未登録者に登録アカウントの個別プリンターが適用されない
+        E2. 印刷OFFアカウントで印刷が発火しない（全体ONでも）
+        E3. print_enabled="false"（文字列）が True 扱いにならない（coerce_bool）
+        E4. 全体印刷OFF時にアカウント個別ONでも印刷しない（マスタースイッチ優先）
+        E5. plan_pipeline の printer_name 引数（旧経路）が decision の解決結果を
+            上書きしない（decision が非空なら decision 優先）
+      過小マッチ/欠落系:
+        E6. アカウント個別プリンター空 → 全体設定へフォールバック
+        E7. 個別・全体とも空 → ""（OSデフォルト。例外なし）
+        E8. printer_name 非文字列（数値/None/dict）でも例外なし → "" 扱い
+        E9. print_enabled 省略・None → True（印刷される。無言の印刷欠落防止）
+        E10. 存在しないプリンター名 → routing はそのまま通す（印刷時エラーは
+             ログのみ、保存・返信は継続 = printing/app 層の責務）
     """
     uid = normalize_user_id(user_id)
     account = find_account(accounts, uid)
     default_folder = _clean_text(default_save_folder)
+    default_printer = _clean_text(default_printer_name)
 
     if account is not None:
         acc_folder = _clean_text(account.get("save_folder"))
         save_folder = acc_folder or default_folder  # → B1, B2
         copies = normalize_copies(account.get("copies"), fallback=default_copies)
         reply = resolve_reply(account.get("reply_message"))  # → A10
+        acc_printer = _clean_text(account.get("printer_name"))  # 非文字列→"" → E8
         return RoutingDecision(
             user_id=uid,
             is_registered=True,
@@ -307,6 +369,8 @@ def resolve_routing(user_id, accounts,
             save_folder=save_folder,
             copies=copies,
             reply_message=reply,
+            printer_name=acc_printer or default_printer,  # → E6, E7
+            print_enabled=coerce_bool(account.get("print_enabled"), default=True),  # → E9
         )
 
     return RoutingDecision(
@@ -316,6 +380,8 @@ def resolve_routing(user_id, accounts,
         save_folder=default_folder,  # 空でも例外なし → B11
         copies=normalize_copies(default_copies),
         reply_message=resolve_reply(default_reply_message),  # → B4
+        printer_name=default_printer,  # 個別設定は漏れない → E1
+        print_enabled=True,
     )
 
 
@@ -325,26 +391,26 @@ def resolve_routing(user_id, accounts,
 
 def plan_pipeline(decision: RoutingDecision,
                   print_enabled=True,
-                  printer_name="",
-                  yakushimaru_folder="") -> PipelinePlan:
+                  printer_name="") -> PipelinePlan:
     """RoutingDecision と全体設定から、各工程の実行可否を決める。
 
-    薬師丸なし/返信なし/プリンター未設定/保存先のみ 等、
+    返信なし/プリンター未設定/保存先のみ 等、
     空設定のどの組み合わせでも例外を出さず妥当な計画を返す → B3
-    - 印刷: print_enabled が偽なら実行しない。printer_name 空は
-      「OS デフォルトプリンター」を意味し印刷自体はスキップしない
+    - 工程順(v1.3.0): 受信 → 印刷 → 保存 で終了。印刷失敗でも保存は必ず実行
+    - 印刷(v1.3.0): do_print = 全体スイッチ(print_enabled) AND アカウント個別
+      (decision.print_enabled)。全体OFFなら個別ONでも印刷しない → E4。
+      個別OFFでも保存・返信は通常どおり（印刷のみスキップ）→ E2
+    - プリンター(v1.3.0): decision.printer_name（個別→全体解決済み）を優先し、
+      空のときのみ printer_name 引数（後方互換の全体設定直渡し経路）を使用 → E5。
+      どちらも空なら "" = OS デフォルトプリンター（printing 側でフォールバック）
       （実際にプリンターが存在しない場合は printing 側が例外→ログで完結）
-    - 薬師丸: フォルダ設定時のみ。印刷成否とは無関係に印刷工程の後で実施
     - 返信: decision.reply_message が None ならスキップ
     """
-    yaku = _clean_text(yakushimaru_folder)
     return PipelinePlan(
         save_folder=decision.save_folder,
         copies=decision.copies,
-        do_print=bool(print_enabled),
-        printer_name=_clean_text(printer_name),
-        do_yakushimaru=bool(yaku),
-        yakushimaru_folder=yaku,
+        do_print=bool(print_enabled) and coerce_bool(decision.print_enabled, default=True),
+        printer_name=decision.printer_name or _clean_text(printer_name),
         reply_message=decision.reply_message,
     )
 
@@ -416,7 +482,27 @@ def normalize_business_hours(value) -> dict:
     return out
 
 
-def is_business_open(now_dt: datetime, business_hours) -> bool:
+def is_japanese_holiday(date_obj, is_holiday_fn=None) -> bool:
+    """日本の祝日か（例外安全）。
+
+    - is_holiday_fn 指定時はそれを使用（テストでの固定注入用 DI）
+    - 未指定時は jpholiday（未導入なら常に False = 非祝日扱いフォールバック）
+    - 判定関数が例外を投げても落とさず False（→ H4: 祝日誤判定より
+      「祝日扱いで返信が止まる」方が事故として重いため非祝日側に倒す）
+    """
+    fn = is_holiday_fn
+    if fn is None:
+        if not HAS_JPHOLIDAY:
+            return False
+        fn = _jpholiday.is_holiday
+    try:
+        return bool(fn(date_obj))
+    except Exception:
+        return False
+
+
+def is_business_open(now_dt: datetime, business_hours,
+                     respond_on_holidays=True, is_holiday_fn=None) -> bool:
     """now_dt が営業時間内かを判定する。
 
     - 境界方針: 開始時刻は含む・終了時刻は含まない（9:00〜18:00 →
@@ -424,6 +510,21 @@ def is_business_open(now_dt: datetime, business_hours) -> bool:
     - 日跨ぎ（start > end、例 22:00〜02:00）に対応: 窓は「開始日の open フラグ」に
       属する。土曜 22:00〜02:00 なら日曜 1:00 も営業中（土曜の窓の続き）→ C10
     - start == end の日は営業なし扱い
+    - 祝日(v1.3.0): respond_on_holidays=False のとき、日本の祝日は曜日設定に
+      かかわらず休業扱い（→ 返信は翌営業日へ繰り延べ。保存・印刷は呼び出し側で
+      即時実行のまま）。祝日判定は「窓の開始日」に対して行う（日跨ぎ窓は
+      開始日が祝日なら翌日未明の部分も休業扱い → H6）。
+      デフォルト True（祝日考慮なし）= 従来挙動・後方互換
+
+    【v1.3.0 祝日 adversarial シナリオ】
+      H1. 祝日+営業曜日+respond_on_holidays=False → 休業扱い（時間内でも queue）
+      H2. 祝日+営業曜日+respond_on_holidays=True → 通常の曜日設定どおり営業
+      H3. 非祝日は False 設定でも通常営業（過剰休業しない）
+      H4. 祝日判定関数が例外を投げても落ちない（非祝日扱い）
+      H5. 振替休日も祝日として扱われる（jpholiday が対応。注入テストで担保）
+      H6. 日跨ぎ営業の開始日が祝日 → 翌日未明の窓も休業
+      H7. 祝日休業中は保留返信キューも送信されない（keep のまま）
+      H8. 引数省略時は従来挙動（祝日考慮なし）で後方互換
     """
     bh = normalize_business_hours(business_hours)
     t = now_dt.hour * 60 + now_dt.minute
@@ -432,6 +533,11 @@ def is_business_open(now_dt: datetime, business_hours) -> bool:
         d = bh[day]
         if not d["open"]:
             continue
+        # 祝日は「窓の開始日」で判定（offset=1 は前日開始の日跨ぎ窓）
+        if not respond_on_holidays:
+            window_start_date = (now_dt - timedelta(days=offset)).date()
+            if is_japanese_holiday(window_start_date, is_holiday_fn):
+                continue  # → H1, H6
         s = _parse_hhmm(d["start"])
         e = _parse_hhmm(d["end"])
         if s is None or e is None or s == e:
@@ -451,7 +557,8 @@ def is_business_open(now_dt: datetime, business_hours) -> bool:
 
 def decide_reply_action(reply_message, now_dt: datetime, event_timestamp_ms,
                         business_hours,
-                        token_max_age_sec=REPLY_TOKEN_MAX_AGE_SEC) -> str:
+                        token_max_age_sec=REPLY_TOKEN_MAX_AGE_SEC,
+                        respond_on_holidays=True, is_holiday_fn=None) -> str:
     """返信の扱いを決定する純粋関数。
 
     Returns:
@@ -467,7 +574,9 @@ def decide_reply_action(reply_message, now_dt: datetime, event_timestamp_ms,
     """
     if resolve_reply(reply_message) is None:
         return "none"
-    if not is_business_open(now_dt, business_hours):
+    if not is_business_open(now_dt, business_hours,
+                            respond_on_holidays=respond_on_holidays,
+                            is_holiday_fn=is_holiday_fn):
         return "queue"
     try:
         ts = float(event_timestamp_ms) / 1000.0
@@ -504,7 +613,8 @@ def add_pending_reply(pending, user_id, message, received_iso) -> list:
 
 
 def select_pending_to_send(pending, now_dt: datetime, business_hours,
-                           max_age_days=PENDING_MAX_AGE_DAYS) -> tuple:
+                           max_age_days=PENDING_MAX_AGE_DAYS,
+                           respond_on_holidays=True, is_holiday_fn=None) -> tuple:
     """保留返信キューから (送信対象, 破棄対象, 保持) に振り分ける（非破壊）。
 
     - 破棄: 受信から max_age_days を「超えた」もの（ちょうど7日は保持 → C13）、
@@ -514,7 +624,9 @@ def select_pending_to_send(pending, now_dt: datetime, business_hours,
     """
     to_send, to_discard, keep = [], [], []
     items = [p for p in pending if isinstance(p, dict)] if isinstance(pending, list) else []
-    open_now = is_business_open(now_dt, business_hours)
+    open_now = is_business_open(now_dt, business_hours,
+                                respond_on_holidays=respond_on_holidays,
+                                is_holiday_fn=is_holiday_fn)
     for p in items:
         uid = normalize_user_id(p.get("user_id"))
         msg = p.get("message") if isinstance(p.get("message"), str) else ""

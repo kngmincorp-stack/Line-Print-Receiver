@@ -12,3 +12,5 @@ processed_ids.json
 relay/node_modules/
 relay/.wrangler/
 pending_replies.json
+update_log.txt
+update_log_failed.txt

@@ -153,12 +153,11 @@ class TestUnderMatch(unittest.TestCase):
                                     default_save_folder="D:\\default")
         self.assertEqual(d.save_folder, "D:\\default")
 
-    def test_B3_no_yakushimaru_pipeline_completes(self):
-        """B3: 薬師丸未設定でも保存・印刷・返信の計画は正常（薬師丸のみスキップ）"""
+    def test_B3_minimal_settings_pipeline_completes(self):
+        """B3: 最小設定でも 印刷→保存→返信 の計画は正常に生成される
+        （v1.3.0 で薬師丸機能は削除済み）"""
         d = routing.resolve_routing("U123", ACCOUNTS, default_save_folder="D:\\d")
-        plan = routing.plan_pipeline(d, print_enabled=True,
-                                     printer_name="PR-1", yakushimaru_folder="")
-        self.assertFalse(plan.do_yakushimaru)
+        plan = routing.plan_pipeline(d, print_enabled=True, printer_name="PR-1")
         self.assertTrue(plan.do_print)
         self.assertEqual(plan.copies, 3)
         self.assertEqual(plan.reply_message, "受け付けました。")
@@ -231,8 +230,7 @@ class TestUnderMatch(unittest.TestCase):
 class TestEmptyConfigCombinations(unittest.TestCase):
 
     def test_all_empty_combinations_no_exception(self):
-        """薬師丸/返信/プリンター/保存先/print_enabled/登録有無の全組み合わせで例外なし"""
-        yaku_opts = ["", "D:\\yaku"]
+        """返信/プリンター/保存先/print_enabled/登録有無の全組み合わせで例外なし"""
         reply_opts = ["", "ありがとうございます"]
         printer_opts = ["", "Canon XX"]
         folder_opts = ["", "D:\\save"]
@@ -241,24 +239,22 @@ class TestEmptyConfigCombinations(unittest.TestCase):
         user_opts = ["", "U123", "Uunknown"]
 
         count = 0
-        for yaku, rep, prn, fol, pen, accs, uid in itertools.product(
-                yaku_opts, reply_opts, printer_opts, folder_opts,
+        for rep, prn, fol, pen, accs, uid in itertools.product(
+                reply_opts, printer_opts, folder_opts,
                 print_opts, account_opts, user_opts):
             d = routing.resolve_routing(uid, accs,
                                         default_save_folder=fol,
                                         default_copies=1,
                                         default_reply_message=rep)
             plan = routing.plan_pipeline(d, print_enabled=pen,
-                                         printer_name=prn,
-                                         yakushimaru_folder=yaku)
+                                         printer_name=prn)
             # 不変条件
             self.assertGreaterEqual(plan.copies, 1)
-            self.assertEqual(plan.do_yakushimaru, bool(yaku))
             self.assertEqual(plan.do_print, pen)
             if plan.reply_message is not None:
                 self.assertTrue(plan.reply_message.strip())
             count += 1
-        self.assertEqual(count, 2 * 2 * 2 * 2 * 2 * 2 * 3)
+        self.assertEqual(count, 2 * 2 * 2 * 2 * 2 * 3)
 
 
 # ===========================================================================
@@ -650,6 +646,247 @@ class TestPendingQueue(unittest.TestCase):
         send2, _, _ = routing.select_pending_to_send(
             keep + failed, at(MON, 10, 5), DEFAULT_BH)
         self.assertEqual(send2, failed)
+
+
+# ===========================================================================
+# v1.3.0 アカウント毎プリンター（E1-E10）
+# ===========================================================================
+PRINTER_ACCOUNTS = [
+    {"user_id": "Up1", "display_name": "個別プリンター", "copies": 2,
+     "save_folder": "", "reply_message": "受付",
+     "printer_name": "Brother ABC", "print_enabled": True},
+    {"user_id": "Up2", "display_name": "印刷OFF職員", "copies": 1,
+     "save_folder": "D:\\staff", "reply_message": "",
+     "printer_name": "", "print_enabled": False},
+    {"user_id": "Up3", "display_name": "旧式レコード"},  # v1.2以前: キー自体なし
+]
+
+
+class TestPerAccountPrinter(unittest.TestCase):
+
+    def test_E_account_printer_used(self):
+        """登録アカウントの個別プリンターが適用される"""
+        d = routing.resolve_routing("Up1", PRINTER_ACCOUNTS,
+                                    default_printer_name="Canon XYZ")
+        self.assertEqual(d.printer_name, "Brother ABC")
+        self.assertTrue(d.print_enabled)
+
+    def test_E6_empty_account_printer_falls_back_to_global(self):
+        """E6: 個別プリンター空 → 全体設定へフォールバック"""
+        d = routing.resolve_routing("Up2", PRINTER_ACCOUNTS,
+                                    default_printer_name="Canon XYZ")
+        self.assertEqual(d.printer_name, "Canon XYZ")
+
+    def test_E7_fallback_chain_to_os_default(self):
+        """E7: 個別・全体とも空 → ""（printing側でOSデフォルトへ。連鎖網羅）"""
+        # 個別あり → 個別
+        d1 = routing.resolve_routing("Up1", PRINTER_ACCOUNTS, default_printer_name="")
+        self.assertEqual(d1.printer_name, "Brother ABC")
+        # 個別なし・全体あり → 全体
+        d2 = routing.resolve_routing("Up3", PRINTER_ACCOUNTS, default_printer_name="G1")
+        self.assertEqual(d2.printer_name, "G1")
+        # 個別なし・全体なし → ""（OSデフォルト）
+        d3 = routing.resolve_routing("Up3", PRINTER_ACCOUNTS, default_printer_name="")
+        self.assertEqual(d3.printer_name, "")
+        plan = routing.plan_pipeline(d3, print_enabled=True)
+        self.assertEqual(plan.printer_name, "")
+        self.assertTrue(plan.do_print)  # プリンター未設定でも印刷はスキップしない
+
+    def test_E1_unregistered_never_gets_account_printer(self):
+        """E1: 未登録者に登録アカウントの個別プリンターが漏れない"""
+        d = routing.resolve_routing("Uunknown", PRINTER_ACCOUNTS,
+                                    default_printer_name="Canon XYZ")
+        self.assertFalse(d.is_registered)
+        self.assertEqual(d.printer_name, "Canon XYZ")   # 全体設定のみ
+        self.assertTrue(d.print_enabled)                # 個別OFFも漏れない
+
+    def test_E2_print_off_account_other_steps_normal(self):
+        """E2: 印刷OFFアカウント → 印刷のみスキップ、保存・返信は通常"""
+        d = routing.resolve_routing("Up2", PRINTER_ACCOUNTS,
+                                    default_save_folder="D:\\default",
+                                    default_reply_message="デフォ返信")
+        self.assertFalse(d.print_enabled)
+        plan = routing.plan_pipeline(d, print_enabled=True)
+        self.assertFalse(plan.do_print)                 # 印刷のみOFF
+        self.assertEqual(plan.save_folder, "D:\\staff") # 保存は通常
+        self.assertIsNone(plan.reply_message)           # 返信空は従来仕様どおり
+
+    def test_E4_global_off_overrides_account_on(self):
+        """E4: 全体印刷OFF → アカウント個別ONでも印刷しない（マスタースイッチ）"""
+        d = routing.resolve_routing("Up1", PRINTER_ACCOUNTS)
+        self.assertTrue(d.print_enabled)
+        plan = routing.plan_pipeline(d, print_enabled=False)
+        self.assertFalse(plan.do_print)
+
+    def test_E9_missing_print_enabled_defaults_true(self):
+        """E9: print_enabled 省略（v1.2以前のconfig）→ True（無言の印刷欠落防止）"""
+        d = routing.resolve_routing("Up3", PRINTER_ACCOUNTS)
+        self.assertTrue(d.print_enabled)
+        plan = routing.plan_pipeline(d, print_enabled=True)
+        self.assertTrue(plan.do_print)
+
+    def test_E3_E8_malformed_config_values(self):
+        """E3/E8: config手編集で printer_name 非文字列・print_enabled 文字列でも落ちない"""
+        accounts = [
+            {"user_id": "U1", "printer_name": 123, "print_enabled": "false"},
+            {"user_id": "U2", "printer_name": None, "print_enabled": "true"},
+            {"user_id": "U3", "printer_name": ["x"], "print_enabled": {}},
+            {"user_id": "U4", "printer_name": "  PR-9  ", "print_enabled": 0},
+        ]
+        d1 = routing.resolve_routing("U1", accounts, default_printer_name="G")
+        self.assertEqual(d1.printer_name, "G")     # 非文字列 → "" → 全体へ
+        self.assertFalse(d1.print_enabled)         # "false" は False（E3）
+        d2 = routing.resolve_routing("U2", accounts, default_printer_name="G")
+        self.assertEqual(d2.printer_name, "G")
+        self.assertTrue(d2.print_enabled)
+        d3 = routing.resolve_routing("U3", accounts)
+        self.assertEqual(d3.printer_name, "")
+        self.assertTrue(d3.print_enabled)          # 不明な型 → default True
+        d4 = routing.resolve_routing("U4", accounts)
+        self.assertEqual(d4.printer_name, "PR-9")  # 前後空白は除去
+        self.assertFalse(d4.print_enabled)         # 数値0 → False
+
+    def test_E10_nonexistent_printer_passes_through(self):
+        """E10: 存在しないプリンター名（入替後）→ routingは検証せずそのまま通す
+        （印刷時に printing 側が PrintError → app がログのみで他工程継続）"""
+        accounts = [{"user_id": "U1", "printer_name": "撤去済みプリンター"}]
+        d = routing.resolve_routing("U1", accounts, default_printer_name="G")
+        self.assertEqual(d.printer_name, "撤去済みプリンター")
+        plan = routing.plan_pipeline(d, print_enabled=True)
+        self.assertTrue(plan.do_print)  # 計画段階では印刷実行（失敗はログで完結）
+
+    def test_E5_legacy_printer_arg_does_not_override(self):
+        """E5: plan_pipeline の printer_name 引数（旧経路）は decision が空のときのみ使用"""
+        d = routing.resolve_routing("Up1", PRINTER_ACCOUNTS, default_printer_name="")
+        plan = routing.plan_pipeline(d, print_enabled=True, printer_name="旧経路PR")
+        self.assertEqual(plan.printer_name, "Brother ABC")  # decision優先
+        d2 = routing.resolve_routing("Uunknown", [], default_printer_name="")
+        plan2 = routing.plan_pipeline(d2, print_enabled=True, printer_name="旧経路PR")
+        self.assertEqual(plan2.printer_name, "旧経路PR")     # 後方互換フォールバック
+
+    def test_coerce_bool(self):
+        """coerce_bool の網羅"""
+        self.assertTrue(routing.coerce_bool(True))
+        self.assertFalse(routing.coerce_bool(False))
+        self.assertTrue(routing.coerce_bool(None, default=True))
+        self.assertFalse(routing.coerce_bool(None, default=False))
+        for s in ("false", "FALSE", " no ", "0", "off"):
+            self.assertFalse(routing.coerce_bool(s), s)
+        for s in ("true", "yes", "1", "on", "何か"):
+            self.assertTrue(routing.coerce_bool(s), s)
+        self.assertTrue(routing.coerce_bool("", default=True))
+        self.assertFalse(routing.coerce_bool(0))
+        self.assertTrue(routing.coerce_bool(2))
+        self.assertTrue(routing.coerce_bool({}, default=True))
+        self.assertFalse(routing.coerce_bool([], default=False))
+
+
+# ===========================================================================
+# v1.3.0 祝日対応（H1-H8）
+# 判定は固定注入（is_holiday_fn）で実カレンダー非依存 → テストが日付で不安定にならない
+# ===========================================================================
+from datetime import date  # noqa: E402
+
+# 基準週の月曜(2026-07-27)を「祝日」とみなす固定判定
+FIXED_HOLIDAY = date(2026, 7, 27)
+fixed_is_holiday = lambda d: d == FIXED_HOLIDAY  # noqa: E731
+raising_is_holiday = lambda d: (_ for _ in ()).throw(RuntimeError("boom"))  # noqa: E731
+
+
+class TestHolidays(unittest.TestCase):
+
+    def _ts(self, dt, age_sec=0):
+        return int((dt.timestamp() - age_sec) * 1000)
+
+    def test_H1_holiday_closed_when_respond_off(self):
+        """H1: 祝日+営業曜日+チェックOFF → 休業扱い（時間内でも queue）"""
+        now = at(MON, 10, 0)  # 月曜=営業曜日・営業時間内・固定祝日
+        self.assertFalse(routing.is_business_open(
+            now, DEFAULT_BH, respond_on_holidays=False, is_holiday_fn=fixed_is_holiday))
+        self.assertEqual(
+            routing.decide_reply_action("返信", now, self._ts(now), DEFAULT_BH,
+                                        respond_on_holidays=False,
+                                        is_holiday_fn=fixed_is_holiday),
+            "queue")
+
+    def test_H2_holiday_open_when_respond_on(self):
+        """H2: 祝日+チェックON → 通常の曜日設定どおり営業（reply）"""
+        now = at(MON, 10, 0)
+        self.assertTrue(routing.is_business_open(
+            now, DEFAULT_BH, respond_on_holidays=True, is_holiday_fn=fixed_is_holiday))
+        self.assertEqual(
+            routing.decide_reply_action("返信", now, self._ts(now), DEFAULT_BH,
+                                        respond_on_holidays=True,
+                                        is_holiday_fn=fixed_is_holiday),
+            "reply")
+
+    def test_H3_non_holiday_unaffected_by_off_setting(self):
+        """H3: 非祝日（火曜）はチェックOFFでも通常営業（過剰休業しない）"""
+        tue = at(MON, 10, 0) + timedelta(days=1)
+        self.assertTrue(routing.is_business_open(
+            tue, DEFAULT_BH, respond_on_holidays=False, is_holiday_fn=fixed_is_holiday))
+
+    def test_H4_holiday_fn_exception_safe(self):
+        """H4: 祝日判定関数が例外 → 落ちず非祝日扱い（営業継続）"""
+        now = at(MON, 10, 0)
+        self.assertTrue(routing.is_business_open(
+            now, DEFAULT_BH, respond_on_holidays=False, is_holiday_fn=raising_is_holiday))
+        self.assertEqual(
+            routing.decide_reply_action("返信", now, self._ts(now), DEFAULT_BH,
+                                        respond_on_holidays=False,
+                                        is_holiday_fn=raising_is_holiday),
+            "reply")
+        self.assertFalse(routing.is_japanese_holiday(FIXED_HOLIDAY, raising_is_holiday))
+
+    @unittest.skipUnless(routing.HAS_JPHOLIDAY, "jpholiday 未導入")
+    def test_H5_substitute_holiday_via_jpholiday(self):
+        """H5: 振替休日（2026-05-06 水曜=憲法記念日の振替）を実ライブラリで判定"""
+        substitute = datetime(2026, 5, 6, 10, 0)  # 水曜・営業時間内
+        self.assertTrue(routing.is_japanese_holiday(substitute.date()))
+        self.assertFalse(routing.is_business_open(
+            substitute, DEFAULT_BH, respond_on_holidays=False))
+        self.assertTrue(routing.is_business_open(
+            substitute, DEFAULT_BH, respond_on_holidays=True))
+        # 平日は祝日扱いされない
+        self.assertFalse(routing.is_japanese_holiday(date(2026, 7, 28)))
+
+    def test_H6_overnight_window_start_day_holiday(self):
+        """H6: 日跨ぎ営業の開始日（土曜）が祝日 → 翌日未明の窓も休業"""
+        bh = routing.default_business_hours()
+        bh["sat"] = {"open": True, "start": "22:00", "end": "02:00"}
+        sat_holiday = lambda d: d == SAT.date()  # noqa: E731
+        # 土曜23時（祝日当日）
+        self.assertFalse(routing.is_business_open(
+            at(SAT, 23, 0), bh, respond_on_holidays=False, is_holiday_fn=sat_holiday))
+        # 日曜1時（前日=祝日開始の窓）も休業
+        self.assertFalse(routing.is_business_open(
+            at(SUN, 1, 0), bh, respond_on_holidays=False, is_holiday_fn=sat_holiday))
+        # ON なら両方営業
+        self.assertTrue(routing.is_business_open(
+            at(SAT, 23, 0), bh, respond_on_holidays=True, is_holiday_fn=sat_holiday))
+
+    def test_H7_pending_not_sent_on_holiday(self):
+        """H7: 祝日休業中は保留返信キューも送信されない（keep のまま）"""
+        q = [{"user_id": "U1", "message": "A",
+              "received": at(MON, 8, 0).isoformat()}]
+        send, discard, keep = routing.select_pending_to_send(
+            q, at(MON, 10, 0), DEFAULT_BH,
+            respond_on_holidays=False, is_holiday_fn=fixed_is_holiday)
+        self.assertEqual(send, [])
+        self.assertEqual(len(keep), 1)
+        # ON なら送信される
+        send2, _, _ = routing.select_pending_to_send(
+            q, at(MON, 10, 0), DEFAULT_BH,
+            respond_on_holidays=True, is_holiday_fn=fixed_is_holiday)
+        self.assertEqual(len(send2), 1)
+
+    def test_H8_default_args_backward_compatible(self):
+        """H8: 引数省略時は従来挙動（祝日考慮なし）で後方互換"""
+        now = at(MON, 10, 0)  # 固定祝日だが引数省略なら営業（実カレンダーでは非祝日）
+        self.assertTrue(routing.is_business_open(now, DEFAULT_BH))
+        self.assertEqual(
+            routing.decide_reply_action("返信", now, self._ts(now), DEFAULT_BH),
+            "reply")
 
 
 if __name__ == "__main__":

@@ -15,9 +15,11 @@ a = Analysis(
     datas=[('VERSION', '.')],
     hiddenimports=[
         'routing', 'printing', 'relay_client',
-        'pyngrok', 'pyngrok.ngrok', 'pyngrok.conf', 'pyngrok.installer',
+        'jpholiday',
         'win32print', 'win32ui', 'win32con', 'win32gui',
-        'PIL', 'PIL.Image', 'PIL.ImageWin',
+        'PIL', 'PIL.Image', 'PIL.ImageWin', 'PIL.ImageDraw',
+        'pystray', 'pystray._win32', 'pystray._base', 'pystray._util',
+        'pystray._util.win32',
         'certifi',
     ],
     hookspath=[],
@@ -70,7 +72,7 @@ def main():
     # --- deps ---
     print("[1/4] install dependencies...")
     subprocess.run([sys.executable, "-m", "pip", "install",
-                    "pyngrok", "certifi", "pywin32", "pillow",
+                    "certifi", "pywin32", "pillow", "pystray", "jpholiday",
                     "pyinstaller", "--quiet"])
     print()
 

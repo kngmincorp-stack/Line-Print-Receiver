@@ -1,25 +1,23 @@
 """LINE Print Receiver - メインアプリケーション
 
-LINE で画像を受信 → 保存 → カラー印刷 → 薬師丸用フォルダへコピー → 定型文自動返信。
-ベース: LINE Image Receiver（Webhook受信・ngrok自動トンネル・GitHub自動更新）
-振り分けロジックは routing.py（純粋関数）、印刷は printing.py に分離。
+LINE で画像を受信 → カラー印刷 → 保存先フォルダへ保存 → 定型文自動返信。
+受信は Cloudflare Worker 中継のポーリング方式（v1.3.0 で ngrok 方式は廃止）。
+振り分けロジックは routing.py（純粋関数）、印刷は printing.py、
+中継クライアントは relay_client.py に分離。
 """
+import ctypes
 import os
 import ssl
 import subprocess
 import sys
 import json
-import hmac
-import hashlib
-import base64
-import shutil
 import threading
 import tempfile
 import urllib.request
 import urllib.error
 import urllib.parse
+import winreg
 import zipfile
-from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
 # SSL証明書の設定（PyInstaller EXE対応）
@@ -37,15 +35,17 @@ import printing
 import relay_client
 
 try:
-    from pyngrok import ngrok, conf
-    HAS_NGROK = True
+    import pystray
+    from PIL import Image, ImageDraw
+    HAS_TRAY = True
 except ImportError:
-    HAS_NGROK = False
+    HAS_TRAY = False
 
 # ---------------------------------------------------------------------------
 CONFIG_FILE = "config.json"
 PROCESSED_FILE = "processed_ids.json"  # 二重印刷防止用の処理済みmessageId永続化
 PENDING_FILE = "pending_replies.json"  # 営業時間外の保留返信キュー（永続化）
+GLOBAL_PRINTER_LABEL = "（全体設定に従う）"  # アカウント毎プリンターの既定選択肢
 PENDING_FLUSH_INTERVAL_MS = 60 * 1000  # 保留返信のフラッシュ間隔（1分）
 FOLLOWERS_FETCH_CAP = 500              # 友だち一覧の表示名解決の上限（レート配慮）
 VERSION_FILE = "VERSION"
@@ -87,37 +87,93 @@ def _safe_filename(name: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Webhook HTTP Handler
+# スタートアップ登録（HKCU Run キー / Cloud Printer 同方式）
 # ---------------------------------------------------------------------------
-class WebhookHandler(BaseHTTPRequestHandler):
-    def do_POST(self):
-        if self.path != "/callback":
-            self.send_response(404)
-            self.end_headers()
-            return
+_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_RUN_VALUE = "LinePrintReceiver"
 
-        content_length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(content_length)
-        signature = self.headers.get("X-Line-Signature", "")
 
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
-        self.wfile.write(b'{"status":"ok"}')
+def _startup_command() -> str:
+    """スタートアップ登録用の起動コマンド（--autostart でトレイ常駐起動）"""
+    if getattr(sys, 'frozen', False):
+        return f'"{sys.executable}" --autostart'
+    script = os.path.abspath(__file__)
+    interp = sys.executable
+    # コンソール窓を出さないよう pythonw を優先
+    pythonw = os.path.join(os.path.dirname(interp), "pythonw.exe")
+    if os.path.isfile(pythonw):
+        interp = pythonw
+    return f'"{interp}" "{script}" --autostart'
 
-        threading.Thread(
-            target=self.server.app._handle_webhook,
-            args=(body, signature), daemon=True
-        ).start()
 
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.end_headers()
-        self.wfile.write("LINE Print Receiver - Webhook Active".encode())
+def _is_startup_registered() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as key:
+            value, _ = winreg.QueryValueEx(key, _RUN_VALUE)
+            return bool(value)
+    except OSError:
+        return False
 
-    def log_message(self, format, *args):
-        pass
+
+def _set_startup_registered(enabled: bool):
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0,
+                        winreg.KEY_SET_VALUE) as key:
+        if enabled:
+            winreg.SetValueEx(key, _RUN_VALUE, 0, winreg.REG_SZ, _startup_command())
+        else:
+            try:
+                winreg.DeleteValue(key, _RUN_VALUE)
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# 多重起動ガード（B2: 名前付きmutexによるシングルトン）
+# トレイ格納で不可視のまま受信継続中に再起動されると、2プロセスが同時
+# ポーリングし ACK 前の窓で同一イベントを両取得 → 処方箋の二重印刷・
+# 患者への二重返信になるため、2つ目のインスタンスは起動させない。
+# ---------------------------------------------------------------------------
+_MUTEX_NAME = "LinePrintReceiver_SingleInstance"
+_ERROR_ALREADY_EXISTS = 183
+_singleton_mutex_handle = None
+
+
+def _acquire_singleton_mutex() -> bool:
+    """名前付きmutexを取得。既存インスタンスがあれば False。
+
+    - Global\\ 名前空間を優先（コーディネータ指定）、権限等で作成不可なら
+      Local\\ にフォールバック
+    - mutex はプロセス終了（異常終了含む）で OS が自動解放する
+    - API 自体が失敗した場合は起動を妨げない（fail-open。受信できない方が重大）
+    """
+    global _singleton_mutex_handle
+    if _singleton_mutex_handle:
+        return False  # 同一プロセス内の再取得は「既に起動」扱い
+    try:
+        kernel32 = ctypes.windll.kernel32
+        for name in (f"Global\\{_MUTEX_NAME}", f"Local\\{_MUTEX_NAME}"):
+            handle = kernel32.CreateMutexW(None, False, name)
+            if not handle:
+                continue  # 作成不可 → 次の名前空間へ
+            if kernel32.GetLastError() == _ERROR_ALREADY_EXISTS:
+                kernel32.CloseHandle(handle)
+                return False
+            _singleton_mutex_handle = handle
+            return True
+        return True  # どの名前空間でも作成できない環境 → fail-open
+    except Exception:
+        return True
+
+
+def _release_singleton_mutex():
+    """mutexを明示解放（テスト用。通常はプロセス終了でOSが解放）。"""
+    global _singleton_mutex_handle
+    if _singleton_mutex_handle:
+        try:
+            ctypes.windll.kernel32.CloseHandle(_singleton_mutex_handle)
+        except Exception:
+            pass
+        _singleton_mutex_handle = None
 
 
 # ---------------------------------------------------------------------------
@@ -152,6 +208,11 @@ class AccountDialog(tk.Toplevel):
             value=min(99, routing.normalize_copies(acc.get("copies", 1))))
         self.var_save_folder = tk.StringVar(value=acc.get("save_folder", ""))
         self._reply_initial = acc.get("reply_message", "")
+        # v1.3.0: アカウント毎プリンター（非文字列でも落ちないよう安全にパース）
+        raw_printer = acc.get("printer_name")
+        self._printer_initial = raw_printer.strip() if isinstance(raw_printer, str) else ""
+        self.var_print_enabled = tk.BooleanVar(
+            value=routing.coerce_bool(acc.get("print_enabled"), default=True))
 
         if not self._is_edit:
             for uid, info in (known_senders or {}).items():
@@ -211,6 +272,8 @@ class AccountDialog(tk.Toplevel):
         frm = ttk.LabelFrame(self, text="アカウント設定")
         frm.pack(fill="x", padx=10, pady=4)
 
+        # v1.3.0: 配置順は 保存先 → 部数 → 返信文 → プリンター・印刷ON/OFF
+        # （処理フロー 受信→印刷→保存 の設定を1つの流れで指定できるように）
         ttk.Label(frm, text="userId:").grid(row=0, column=0, sticky="e", **pad)
         ent_uid = ttk.Entry(frm, textvariable=self.var_user_id, width=44, state="readonly")
         ent_uid.grid(row=0, column=1, columnspan=2, sticky="ew", **pad)
@@ -219,17 +282,18 @@ class AccountDialog(tk.Toplevel):
         ttk.Entry(frm, textvariable=self.var_display_name, width=44).grid(
             row=1, column=1, columnspan=2, sticky="ew", **pad)
 
-        ttk.Label(frm, text="印刷部数:").grid(row=2, column=0, sticky="e", **pad)
-        ttk.Spinbox(frm, from_=1, to=99, textvariable=self.var_copies, width=6).grid(
-            row=2, column=1, sticky="w", **pad)
-
-        ttk.Label(frm, text="保存先フォルダ:").grid(row=3, column=0, sticky="e", **pad)
+        ttk.Label(frm, text="保存先フォルダ:").grid(row=2, column=0, sticky="e", **pad)
         ttk.Entry(frm, textvariable=self.var_save_folder, width=36).grid(
-            row=3, column=1, sticky="ew", **pad)
+            row=2, column=1, sticky="ew", **pad)
         ttk.Button(frm, text="参照...", width=8, command=self._browse_folder).grid(
-            row=3, column=2, **pad)
-        ttk.Label(frm, text="※ 空欄 = 全体設定の未登録者用保存先を使用",
-                  foreground="gray").grid(row=4, column=1, columnspan=2, sticky="w", padx=8)
+            row=2, column=2, **pad)
+        ttk.Label(frm, text="※ 空欄 = 全体設定（デフォルト設定）の保存先を使用",
+                  foreground="gray").grid(row=3, column=1, columnspan=2, sticky="w", padx=8)
+
+        ttk.Label(frm, text="印刷部数:").grid(row=4, column=0, sticky="e", **pad)
+        ttk.Spinbox(frm, from_=1, to=99, textvariable=self.var_copies, width=6).grid(
+            row=4, column=1, sticky="w", **pad)
+        frm.columnconfigure(1, weight=1)
 
         frm2 = ttk.LabelFrame(self, text="定型文返信メッセージ（空欄 = 返信しない）")
         frm2.pack(fill="x", padx=10, pady=4)
@@ -237,7 +301,24 @@ class AccountDialog(tk.Toplevel):
         self.txt_reply.pack(fill="x", padx=6, pady=6)
         self.txt_reply.insert("1.0", self._reply_initial or "")
 
-        frm.columnconfigure(1, weight=1)
+        # v1.3.0: アカウント毎プリンター設定
+        frm3 = ttk.LabelFrame(self, text="印刷")
+        frm3.pack(fill="x", padx=10, pady=4)
+
+        ttk.Label(frm3, text="プリンター:").grid(row=0, column=0, sticky="e", **pad)
+        printers = printing.list_printers()
+        values = [GLOBAL_PRINTER_LABEL] + printers
+        # 保存済みのプリンターが現在の一覧に無い場合（入替後等）も選択状態を保てるよう追加
+        if self._printer_initial and self._printer_initial not in printers:
+            values.append(self._printer_initial)
+        self.combo_acc_printer = ttk.Combobox(frm3, values=values, state="readonly", width=38)
+        self.combo_acc_printer.grid(row=0, column=1, sticky="ew", **pad)
+        self.combo_acc_printer.set(self._printer_initial or GLOBAL_PRINTER_LABEL)
+
+        ttk.Checkbutton(frm3, text="印刷する（OFF = 保存・返信のみ）",
+                        variable=self.var_print_enabled).grid(
+            row=1, column=1, sticky="w", **pad)
+        frm3.columnconfigure(1, weight=1)
 
         bf = ttk.Frame(self)
         bf.pack(pady=(6, 10))
@@ -408,12 +489,17 @@ class AccountDialog(tk.Toplevel):
             copies = max(1, int(self.var_copies.get()))
         except Exception:
             copies = 1
+        printer = self.combo_acc_printer.get().strip()
+        if printer == GLOBAL_PRINTER_LABEL:
+            printer = ""  # 空 = 全体設定のプリンターにフォールバック
         self.result = {
             "user_id": uid,
             "display_name": name,
             "copies": copies,
             "save_folder": self.var_save_folder.get().strip(),
             "reply_message": self.txt_reply.get("1.0", "end-1c"),
+            "printer_name": printer,
+            "print_enabled": bool(self.var_print_enabled.get()),
         }
         self.destroy()
 
@@ -430,8 +516,12 @@ class AccountDialog(tk.Toplevel):
 # メインアプリケーション
 # ---------------------------------------------------------------------------
 class LinePrintReceiver:
-    def __init__(self):
+    def __init__(self, autostart: bool = False):
         self.root = tk.Tk()
+        self._autostart = autostart
+        if autostart:
+            # スタートアップ起動はウィンドウ非表示（トレイ常駐）で開始
+            self.root.withdraw()
         # バージョンはウィンドウタイトルに表示（下部バーには出さない）
         self._version = _read_version()
         self.root.title(f"LINE Print Receiver v{self._version}")
@@ -451,9 +541,12 @@ class LinePrintReceiver:
         self.config_path = os.path.join(self.app_dir, CONFIG_FILE)
         self._config_lock = threading.Lock()
 
-        self.server = None
-        self.server_thread = None
-        self._ngrok_tunnel = None
+        self._receiving = False           # 受信稼働中か（トレイアイコン状態にも使用）
+
+        # タスクトレイ（v1.3.0）
+        self._tray_icon = None
+        self._tray_hint_shown = False
+        self._quitting = False            # _quit_app の冪等化ガード
 
         # 中継（ポーリング）方式
         self._poll_stop = None            # threading.Event（稼働中のみ）
@@ -481,18 +574,15 @@ class LinePrintReceiver:
         # tkinter vars
         self.var_secret = tk.StringVar()
         self.var_token = tk.StringVar()
-        self.var_port = tk.IntVar(value=8080)
-        self.var_ngrok_token = tk.StringVar()
-        self.var_receive_mode = tk.StringVar(value="relay")  # "relay" | "ngrok"
         self.var_server_status = tk.StringVar(value="停止中")
-        self.var_status = tk.StringVar(value="サーバー停止中")
+        self.var_status = tk.StringVar(value="受信停止中")
 
-        # 全体設定
+        # 全体設定（未登録アカウント = デフォルト設定）
         self.var_default_folder = tk.StringVar()
         self.var_default_copies = tk.IntVar(value=1)
-        self.var_yakushimaru = tk.StringVar()
         self.var_printer = tk.StringVar()
         self.var_print_enabled = tk.BooleanVar(value=True)
+        self.var_holiday_respond = tk.BooleanVar(value=False)  # 祝日も対応（応答）する
         self._default_reply_text = ""
 
         self._load_config()
@@ -533,48 +623,20 @@ class LinePrintReceiver:
                         command=self._toggle_show_keys).grid(row=0, column=2, rowspan=2, padx=6)
         frm.columnconfigure(1, weight=1)
 
-        frm_mode = ttk.LabelFrame(tab, text="受信方式")
-        frm_mode.pack(fill="x", padx=8, pady=4)
-        ttk.Radiobutton(frm_mode, text="中継サーバー方式（推奨・ngrok不要）",
-                        variable=self.var_receive_mode, value="relay",
-                        command=self._on_receive_mode_changed).pack(side="left", padx=(8, 12), pady=4)
-        ttk.Radiobutton(frm_mode, text="ngrok方式（従来）",
-                        variable=self.var_receive_mode, value="ngrok",
-                        command=self._on_receive_mode_changed).pack(side="left", padx=8, pady=4)
-
-        frm_ngrok = ttk.LabelFrame(tab, text="ngrok (ngrok方式のみ)")
-        frm_ngrok.pack(fill="x", padx=8, pady=4)
-
-        ttk.Label(frm_ngrok, text="Auth Token:").grid(row=0, column=0, sticky="w", padx=6, pady=3)
-        self.ent_ngrok_token = ttk.Entry(frm_ngrok, textvariable=self.var_ngrok_token, width=50, show="*")
-        self.ent_ngrok_token.grid(row=0, column=1, padx=6, pady=3, sticky="ew")
-        frm_ngrok.columnconfigure(1, weight=1)
-
-        ngrok_note = "pyngrok 未検出" if not HAS_NGROK else "ngrok.com で無料アカウント作成 → Auth Token をコピー"
-        self.var_ngrok_status = tk.StringVar(value=ngrok_note)
-        ttk.Label(frm_ngrok, textvariable=self.var_ngrok_status,
-                  foreground="gray").grid(row=1, column=0, columnspan=2, sticky="w", padx=6, pady=(0, 3))
-        self._on_receive_mode_changed()
-
-        frm2 = ttk.LabelFrame(tab, text="Webhookサーバー")
+        frm2 = ttk.LabelFrame(tab, text="受信（中継サーバー方式・ngrok不要）")
         frm2.pack(fill="x", padx=8, pady=4)
 
-        ttk.Label(frm2, text="ポート番号:").grid(row=0, column=0, sticky="w", padx=6, pady=3)
-        ttk.Spinbox(frm2, from_=1024, to=65535, textvariable=self.var_port, width=8).grid(
-            row=0, column=1, sticky="w", padx=6, pady=3)
-
-        ttk.Label(frm2, text="Webhook URL:").grid(row=1, column=0, sticky="w", padx=6, pady=3)
-        self.var_webhook_url = tk.StringVar()
-        self._update_webhook_url()
+        ttk.Label(frm2, text="Webhook URL:").grid(row=0, column=0, sticky="w", padx=6, pady=3)
+        self.var_webhook_url = tk.StringVar(
+            value=self._relay_url.rstrip("/") + "/webhook")
         ttk.Entry(frm2, textvariable=self.var_webhook_url, state="readonly", width=45).grid(
-            row=1, column=1, columnspan=2, padx=6, pady=3, sticky="ew")
-        self.var_port.trace_add("write", lambda *_: self._update_webhook_url())
+            row=0, column=1, columnspan=2, padx=6, pady=3, sticky="ew")
 
-        ttk.Label(frm2, text="状態:").grid(row=2, column=0, sticky="w", padx=6, pady=3)
-        ttk.Label(frm2, textvariable=self.var_server_status).grid(row=2, column=1, sticky="w", padx=6, pady=3)
+        ttk.Label(frm2, text="状態:").grid(row=1, column=0, sticky="w", padx=6, pady=3)
+        ttk.Label(frm2, textvariable=self.var_server_status).grid(row=1, column=1, sticky="w", padx=6, pady=3)
 
         btn_frame = ttk.Frame(frm2)
-        btn_frame.grid(row=2, column=2, padx=6, pady=3, sticky="e")
+        btn_frame.grid(row=1, column=2, padx=6, pady=3, sticky="e")
         self.btn_server_start = ttk.Button(btn_frame, text="起動", width=8, command=self._start_server)
         self.btn_server_start.pack(side="left", padx=2)
         self.btn_server_stop = ttk.Button(btn_frame, text="停止", width=8,
@@ -591,9 +653,8 @@ class LinePrintReceiver:
             "3. 「Messaging API設定」→ Channel Access Token を発行・コピー → 上に貼り付け\n"
             "4. LINE Developers「Messaging API設定」→「Webhookの利用」をON\n"
             "5. 「全体設定」タブで保存先フォルダ・プリンターを設定\n"
-            "6. 「起動」→ Webhook URLは自動設定されます（中継サーバー方式はngrok不要）\n"
-            "7. 画像受信 → 保存 → カラー印刷 → 薬師丸用フォルダへコピー → 自動返信\n"
-            "※ ngrok方式を使う場合のみ ngrok.com の Auth Token が必要です"
+            "6. 「起動」→ Webhook URLは自動設定されます\n"
+            "7. 画像受信 → カラー印刷 → 保存先フォルダへ保存 → 自動返信"
         )
         ttk.Label(frm3, text=guide, justify="left", wraplength=620).pack(padx=8, pady=6, anchor="nw")
 
@@ -611,15 +672,17 @@ class LinePrintReceiver:
         tree_frame = ttk.Frame(tab)
         tree_frame.pack(fill="both", expand=True, padx=8, pady=(2, 4))
 
-        cols = ("name", "copies", "folder", "reply")
+        cols = ("name", "copies", "folder", "printer", "reply")
         self.tree_accounts = ttk.Treeview(tree_frame, columns=cols, show="headings", height=12)
         self.tree_accounts.heading("name", text="表示名")
         self.tree_accounts.heading("copies", text="部数")
         self.tree_accounts.heading("folder", text="保存先")
+        self.tree_accounts.heading("printer", text="プリンター")
         self.tree_accounts.heading("reply", text="返信文")
-        self.tree_accounts.column("name", width=130, minwidth=80)
+        self.tree_accounts.column("name", width=120, minwidth=80)
         self.tree_accounts.column("copies", width=44, minwidth=40, anchor="center", stretch=False)
-        self.tree_accounts.column("folder", width=300, minwidth=150)
+        self.tree_accounts.column("folder", width=220, minwidth=120)
+        self.tree_accounts.column("printer", width=120, minwidth=70)
         self.tree_accounts.column("reply", width=60, minwidth=50, anchor="center", stretch=False)
 
         sb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree_accounts.yview)
@@ -640,7 +703,9 @@ class LinePrintReceiver:
         tab = ttk.Frame(nb)
         nb.add(tab, text=" 全体設定 ")
 
-        frm = ttk.LabelFrame(tab, text="未登録アカウント（デフォルト）")
+        # v1.3.0: 未登録アカウント設定として1つの流れに統合
+        # （上から: 保存先 → 印刷部数 → 返信文 → 印刷項目）
+        frm = ttk.LabelFrame(tab, text="未登録アカウントの設定（デフォルト設定）")
         frm.pack(fill="x", padx=8, pady=(8, 4))
 
         ttk.Label(frm, text="保存先フォルダ:").grid(row=0, column=0, sticky="e", padx=6, pady=3)
@@ -659,34 +724,26 @@ class LinePrintReceiver:
         self.txt_default_reply.insert("1.0", self._default_reply_text or "")
         ttk.Label(frm, text="※ 空欄 = 返信しない", foreground="gray").grid(
             row=3, column=1, sticky="w", padx=6, pady=(0, 4))
-        frm.columnconfigure(1, weight=1)
 
-        frm2 = ttk.LabelFrame(tab, text="薬師丸用フォルダ（賢太入力用）")
-        frm2.pack(fill="x", padx=8, pady=4)
-        ttk.Label(frm2, text="参照先:").grid(row=0, column=0, sticky="e", padx=6, pady=3)
-        ttk.Entry(frm2, textvariable=self.var_yakushimaru, width=44).grid(
-            row=0, column=1, sticky="ew", padx=6, pady=3)
-        ttk.Button(frm2, text="参照...", width=8,
-                   command=lambda: self._browse_into(self.var_yakushimaru)).grid(row=0, column=2, padx=6)
-        ttk.Label(frm2, text="※ 印刷工程の後にこのフォルダへ画像をコピーします。空欄 = コピーしない",
-                  foreground="gray").grid(row=1, column=1, columnspan=2, sticky="w", padx=6, pady=(0, 4))
-        frm2.columnconfigure(1, weight=1)
+        ttk.Separator(frm, orient="horizontal").grid(
+            row=4, column=0, columnspan=3, sticky="ew", padx=6, pady=4)
 
-        frm3 = ttk.LabelFrame(tab, text="印刷")
-        frm3.pack(fill="x", padx=8, pady=4)
+        ttk.Label(frm, text="プリンター:").grid(row=5, column=0, sticky="e", padx=6, pady=3)
+        self.combo_printer = ttk.Combobox(frm, textvariable=self.var_printer, state="readonly", width=42)
+        self.combo_printer.grid(row=5, column=1, sticky="ew", padx=6, pady=3)
+        ttk.Button(frm, text="再読込", width=8, command=self._reload_printers).grid(row=5, column=2, padx=6)
+        ttk.Label(frm, text="※ 未選択 = OSの通常使うプリンター", foreground="gray").grid(
+            row=6, column=1, sticky="w", padx=6, pady=(0, 2))
 
-        ttk.Checkbutton(frm3, text="受信した画像を自動印刷する（カラー）",
+        ttk.Checkbutton(frm, text="受信した画像を自動印刷する（カラー）",
                         variable=self.var_print_enabled).grid(
-            row=0, column=0, columnspan=3, sticky="w", padx=6, pady=3)
-
-        ttk.Label(frm3, text="プリンター:").grid(row=1, column=0, sticky="e", padx=6, pady=3)
-        self.combo_printer = ttk.Combobox(frm3, textvariable=self.var_printer, state="readonly", width=42)
-        self.combo_printer.grid(row=1, column=1, sticky="ew", padx=6, pady=3)
-        ttk.Button(frm3, text="再読込", width=8, command=self._reload_printers).grid(row=1, column=2, padx=6)
-        ttk.Label(frm3, text="※ 未選択 = OSの通常使うプリンター", foreground="gray").grid(
-            row=2, column=1, sticky="w", padx=6, pady=(0, 4))
-        frm3.columnconfigure(1, weight=1)
+            row=7, column=1, columnspan=2, sticky="w", padx=6, pady=(0, 6))
+        frm.columnconfigure(1, weight=1)
         self._reload_printers(initial=True)
+
+        ttk.Label(tab, text="処理の流れ: 画像受信 → カラー印刷 → 保存先フォルダへ保存 → 自動返信\n"
+                            "（印刷に失敗しても保存は必ず実行されます）",
+                  foreground="gray", justify="left").pack(padx=10, pady=(2, 0), anchor="w")
 
         ttk.Button(tab, text="設定を保存", command=self._save_settings_clicked).pack(
             padx=8, pady=8, anchor="e")
@@ -696,7 +753,7 @@ class LinePrintReceiver:
         tab = ttk.Frame(nb)
         nb.add(tab, text=" 営業時間 ")
 
-        ttk.Label(tab, text="営業時間外に届いた画像は「保存・印刷・薬師丸コピー」だけ即実行し、\n"
+        ttk.Label(tab, text="営業時間外に届いた画像は「印刷・保存」だけ即実行し、\n"
                             "定型文返信は翌営業日（営業時間開始後）にまとめて送信します。",
                   justify="left").pack(padx=10, pady=(10, 4), anchor="w")
 
@@ -726,6 +783,19 @@ class LinePrintReceiver:
                   foreground="gray", justify="left").grid(
             row=len(day_labels), column=0, columnspan=4, sticky="w", padx=10, pady=(4, 6))
 
+        # v1.3.0: 祝日対応
+        frm_holiday = ttk.LabelFrame(tab, text="祝日")
+        frm_holiday.pack(fill="x", padx=8, pady=4)
+        ttk.Checkbutton(frm_holiday, text="祝日も対応（応答）する",
+                        variable=self.var_holiday_respond).pack(padx=10, pady=(6, 0), anchor="w")
+        holiday_note = ("※ OFF（推奨）: 日本の祝日は休業扱いとなり、返信は翌営業日にまとめて送信します。\n"
+                        "　 保存・印刷は祝日でも即時実行されます。\n"
+                        "※ ON: 祝日も上の曜日設定どおりに返信します。")
+        if not routing.HAS_JPHOLIDAY:
+            holiday_note += "\n※ 祝日データ（jpholiday）が見つからないため、現在は祝日を判定できません。"
+        ttk.Label(frm_holiday, text=holiday_note, foreground="gray",
+                  justify="left").pack(padx=10, pady=(2, 6), anchor="w")
+
         note = ttk.LabelFrame(tab, text="ご注意（LINE公式アカウントのメッセージ枠）")
         note.pack(fill="x", padx=8, pady=4)
         ttk.Label(note, text="・営業時間内の即時返信（Reply）は無料・無制限です。\n"
@@ -748,33 +818,41 @@ class LinePrintReceiver:
 
     def _build_bottom_bar(self):
         # -- ステータスバー --
-        # （更新関連のUIは表示しない。自動更新はバックグラウンドで無言動作）
+        # （表示は「更新を確認」ボタンと自動起動チェックのみ。技術用語は出さない）
         bar = ttk.Frame(self.root)
         bar.pack(fill="x", padx=6, pady=4)
 
         ttk.Label(bar, textvariable=self.var_status).pack(side="left", padx=4)
-        ttk.Label(bar, text="対応: 画像メッセージのみ", foreground="gray").pack(side="right")
+
+        self.btn_check_update_manual = ttk.Button(
+            bar, text="更新を確認", command=self._manual_check_update)
+        self.btn_check_update_manual.pack(side="right", padx=(0, 4))
+
+        self.var_startup = tk.BooleanVar(value=_is_startup_registered())
+        ttk.Checkbutton(bar, text="Windows起動時に自動起動",
+                        variable=self.var_startup,
+                        command=self._on_startup_toggled).pack(side="right", padx=(0, 12))
+
+    def _on_startup_toggled(self):
+        """スタートアップ登録チェックボックスの切り替え"""
+        enabled = self.var_startup.get()
+        try:
+            _set_startup_registered(enabled)
+            if enabled:
+                self._log("スタートアップに登録しました（Windows起動時にトレイ常駐で自動起動・受信開始）")
+            else:
+                self._log("スタートアップ登録を解除しました")
+        except Exception as e:
+            self.var_startup.set(_is_startup_registered())
+            messagebox.showerror("エラー", f"スタートアップ登録の変更に失敗しました:\n{e}")
 
     # -----------------------------------------------------------------------
     # UI操作
     # -----------------------------------------------------------------------
-    def _on_receive_mode_changed(self):
-        """受信方式切替: ngrok Auth Token 欄は ngrok 方式選択時のみ有効化"""
-        is_ngrok = self.var_receive_mode.get() == "ngrok"
-        self.ent_ngrok_token.configure(state="normal" if is_ngrok else "disabled")
-
     def _toggle_show_keys(self):
         show = "" if self.var_show_keys.get() else "*"
         self.ent_secret.configure(show=show)
         self.ent_token.configure(show=show)
-        self.ent_ngrok_token.configure(show=show)
-
-    def _update_webhook_url(self):
-        try:
-            port = self.var_port.get()
-        except Exception:
-            port = 8080
-        self.var_webhook_url.set(f"http://localhost:{port}/callback")
 
     def _browse_into(self, var: tk.StringVar):
         d = filedialog.askdirectory(title="フォルダを選択")
@@ -801,10 +879,17 @@ class LinePrintReceiver:
             self.tree_accounts.delete(item)
         for acc in self.accounts:
             reply = (acc.get("reply_message") or "").strip()
+            raw_printer = acc.get("printer_name")
+            printer = raw_printer.strip() if isinstance(raw_printer, str) else ""
+            if not routing.coerce_bool(acc.get("print_enabled"), default=True):
+                printer_disp = "印刷しない"
+            else:
+                printer_disp = printer or "(全体)"
             self.tree_accounts.insert("", "end", values=(
                 acc.get("display_name", ""),
                 acc.get("copies", 1),
                 acc.get("save_folder", "") or "（全体設定）",
+                printer_disp,
                 "あり" if reply else "なし",
             ))
 
@@ -879,13 +964,13 @@ class LinePrintReceiver:
                 cfg = json.load(f)
             self.var_secret.set(cfg.get("channel_secret", ""))
             self.var_token.set(cfg.get("channel_access_token", ""))
-            self.var_port.set(cfg.get("port", 8080))
-            self.var_ngrok_token.set(cfg.get("ngrok_auth_token", ""))
-            mode = cfg.get("receive_mode", "relay")
-            self.var_receive_mode.set(mode if mode in ("relay", "ngrok") else "relay")
+            # 旧キー port / ngrok_auth_token / receive_mode / yakushimaru_folder は
+            # v1.3.0 で廃止（後方互換のため存在しても無視して読み飛ばす）
             self._relay_url = (cfg.get("relay_url") or "").strip() or DEFAULT_RELAY_URL
             self.business_hours = routing.normalize_business_hours(
                 cfg.get("business_hours"))
+            self.var_holiday_respond.set(
+                routing.coerce_bool(cfg.get("respond_on_holidays"), default=False))
             self.accounts = [a for a in cfg.get("accounts", []) if isinstance(a, dict)]
             self.var_default_folder.set(cfg.get("default_save_folder", ""))
             try:
@@ -893,9 +978,10 @@ class LinePrintReceiver:
             except Exception:
                 self.var_default_copies.set(1)
             self._default_reply_text = cfg.get("default_reply_message", "")
-            self.var_yakushimaru.set(cfg.get("yakushimaru_folder", ""))
             self.var_printer.set(cfg.get("printer_name", ""))
-            self.var_print_enabled.set(bool(cfg.get("print_enabled", True)))
+            # 文字列"false"等の手編集にも耐性を持たせる（アカウント個別と同一規約）
+            self.var_print_enabled.set(
+                routing.coerce_bool(cfg.get("print_enabled", True), default=True))
             ks = cfg.get("known_senders", {})
             self.known_senders = ks if isinstance(ks, dict) else {}
             # 後方互換で読むが UI には出さない
@@ -908,25 +994,18 @@ class LinePrintReceiver:
             default_copies = max(1, int(self.var_default_copies.get()))
         except Exception:
             default_copies = 1
-        try:
-            port = int(self.var_port.get())
-        except Exception:
-            port = 8080
         return {
             "channel_secret": self.var_secret.get(),
             "channel_access_token": self.var_token.get(),
-            "port": port,
-            "ngrok_auth_token": self.var_ngrok_token.get(),
-            "receive_mode": self.var_receive_mode.get(),
             "relay_url": self._relay_url,
             "accounts": list(self.accounts),
             "default_save_folder": self.var_default_folder.get(),
             "default_copies": default_copies,
             "default_reply_message": self.txt_default_reply.get("1.0", "end-1c")
                 if hasattr(self, "txt_default_reply") else self._default_reply_text,
-            "yakushimaru_folder": self.var_yakushimaru.get(),
             "printer_name": self.var_printer.get(),
             "print_enabled": self.var_print_enabled.get(),
+            "respond_on_holidays": bool(self.var_holiday_respond.get()),
             "known_senders": dict(self.known_senders),
             "github_repo": self._github_repo,
             "business_hours": self._collect_business_hours(),
@@ -1048,7 +1127,8 @@ class LinePrintReceiver:
                 snapshot = list(self._pending_replies)
 
             to_send, to_discard, keep = routing.select_pending_to_send(
-                snapshot, datetime.now(), self.business_hours)
+                snapshot, datetime.now(), self.business_hours,
+                respond_on_holidays=self.var_holiday_respond.get())
 
             for p in to_discard:
                 uid = str(p.get("user_id", ""))[:8]
@@ -1107,28 +1187,23 @@ class LinePrintReceiver:
     # -----------------------------------------------------------------------
     # Webhookサーバー
     # -----------------------------------------------------------------------
-    def _start_server(self):
+    def _start_server(self, auto: bool = False):
+        """受信開始。auto=True（起動時自動開始）はダイアログを出さずログのみ。"""
         secret = self.var_secret.get().strip()
         token = self.var_token.get().strip()
         if not secret or not token:
-            messagebox.showwarning("警告", "Channel Secret と Channel Access Token を入力してください。")
+            if auto:
+                self._log("受信開始不可: Channel Secret / Access Token が未設定です")
+            else:
+                messagebox.showwarning("警告", "Channel Secret と Channel Access Token を入力してください。")
             return
 
-        mode = self.var_receive_mode.get()
-
-        if mode == "ngrok":
-            ngrok_token = self.var_ngrok_token.get().strip()
-            if not ngrok_token:
-                messagebox.showwarning("警告", "ngrok Auth Token を入力してください。\n"
-                                              "ngrok.com で無料アカウント作成後に取得できます。")
-                return
-            if not HAS_NGROK:
-                messagebox.showerror("エラー", "pyngrok が見つかりません。")
-                return
-
         if not self.var_default_folder.get().strip():
-            # 保存先未設定でも起動は許可（最終フォールバックあり）。ただし警告。
-            if not messagebox.askyesno(
+            # 保存先未設定でも起動は許可（最終フォールバックあり）。
+            if auto:
+                self._log(f"注意: 未登録者用保存先が未設定のため、画像はアプリフォルダ内 "
+                          f"'{FALLBACK_SAVE_DIRNAME}' に保存されます")
+            elif not messagebox.askyesno(
                     "確認",
                     "未登録者用の保存先フォルダが未設定です。\n"
                     f"この場合、画像はアプリフォルダ内の '{FALLBACK_SAVE_DIRNAME}' に保存されます。\n"
@@ -1141,75 +1216,33 @@ class LinePrintReceiver:
             pname = self.var_printer.get().strip() or "(OSデフォルト)"
             print_note = f"自動印刷: ON / プリンター: {pname}"
         else:
-            print_note = "自動印刷: OFF（保存・薬師丸コピー・返信のみ実施）"
+            print_note = "自動印刷: OFF（保存・返信のみ実施）"
 
-        if mode == "relay":
-            # ---- 中継サーバー方式: ローカルサーバー・ngrok不要 ----
-            relay_url = self._relay_url.rstrip("/")
-            webhook_url = relay_url + "/webhook"
-            self.var_webhook_url.set(webhook_url)
-
-            self.btn_server_start.configure(state="disabled")
-            self.btn_server_stop.configure(state="normal")
-            self.var_server_status.set("起動中（中継サーバー方式）")
-            self.var_status.set("受信中 - 中継サーバー方式")
-            self._log("中継サーバー方式で受信開始（3秒間隔で確認）")
-            self._log(print_note)
-
-            # LINE Webhook URL を中継サーバーへ自動設定
-            self._set_line_webhook_url(token, webhook_url)
-
-            # ポーリング開始
-            self._relay_fail_counts = {}
-            self._poll_stop = threading.Event()
-            self._poll_thread = threading.Thread(
-                target=self._poll_worker,
-                args=(relay_url, secret, self._poll_stop), daemon=True)
-            self._poll_thread.start()
-            return
-
-        # ---- ngrok方式（従来） ----
-        port = self.var_port.get()
-
-        try:
-            self.server = ThreadingHTTPServer(("0.0.0.0", port), WebhookHandler)
-            self.server.app = self
-        except OSError as e:
-            messagebox.showerror("エラー", f"ポート {port} が使用中です。\n{e}")
-            return
-
-        self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.server_thread.start()
+        # ---- 中継サーバー方式（v1.3.0 で一本化・ngrok廃止）----
+        relay_url = self._relay_url.rstrip("/")
+        webhook_url = relay_url + "/webhook"
+        self.var_webhook_url.set(webhook_url)
 
         self.btn_server_start.configure(state="disabled")
         self.btn_server_stop.configure(state="normal")
-        self.var_server_status.set(f"起動中 (port {port})")
-        self.var_status.set(f"サーバー起動中 - port {port}")
-        self._log(f"Webhookサーバー起動 (port {port})")
+        self.var_server_status.set("受信中")
+        self.var_status.set("受信中")
+        self._log("受信を開始しました（3秒間隔で確認）")
         self._log(print_note)
 
-        # ngrokトンネル開始
-        self._start_ngrok(port, token)
+        # LINE Webhook URL を中継サーバーへ自動設定
+        self._set_line_webhook_url(token, webhook_url)
 
-    def _start_ngrok(self, port: int, line_token: str):
-        """ngrokトンネルを開始し、LINE Webhook URLを自動設定"""
-        ngrok_token = self.var_ngrok_token.get().strip()
-        try:
-            conf.get_default().auth_token = ngrok_token
-            self._ngrok_tunnel = ngrok.connect(port, "http")
-            public_url = self._ngrok_tunnel.public_url
-            if public_url.startswith("http://"):
-                public_url = public_url.replace("http://", "https://", 1)
-            webhook_url = f"{public_url}/callback"
-            self.var_webhook_url.set(webhook_url)
-            self._log(f"ngrokトンネル開通: {public_url}")
-            self.var_ngrok_status.set("トンネル開通中")
+        # ポーリング開始
+        self._relay_fail_counts = {}
+        self._poll_stop = threading.Event()
+        self._poll_thread = threading.Thread(
+            target=self._poll_worker,
+            args=(relay_url, secret, self._poll_stop), daemon=True)
+        self._poll_thread.start()
 
-            # LINE Webhook URL を自動更新
-            self._set_line_webhook_url(line_token, webhook_url)
-        except Exception as e:
-            self._log(f"ngrokエラー: {e}")
-            self.var_ngrok_status.set(f"エラー: {e}")
+        self._receiving = True
+        self._update_tray_icon()
 
     def _set_line_webhook_url(self, token: str, webhook_url: str):
         """LINE Messaging API の Webhook URL を自動設定"""
@@ -1229,41 +1262,22 @@ class LinePrintReceiver:
         except Exception as e:
             self._log(f"LINE Webhook URL設定エラー: {e}")
 
-    def _stop_ngrok(self):
-        """ngrokトンネルを停止"""
-        if self._ngrok_tunnel:
-            try:
-                ngrok.disconnect(self._ngrok_tunnel.public_url)
-            except Exception:
-                pass
-            self._ngrok_tunnel = None
-        if HAS_NGROK:
-            try:
-                ngrok.kill()
-            except Exception:
-                pass
-        self.var_ngrok_status.set("停止中")
-
     def _stop_server(self):
+        was_receiving = self._receiving
         # 中継ポーリング停止
         if self._poll_stop is not None:
             self._poll_stop.set()
             self._poll_stop = None
             self._poll_thread = None
 
-        self._stop_ngrok()
-
-        if self.server:
-            self.server.shutdown()
-            self.server = None
-            self.server_thread = None
-
         self.btn_server_start.configure(state="normal")
         self.btn_server_stop.configure(state="disabled")
         self.var_server_status.set("停止中")
-        self.var_status.set("サーバー停止中")
-        self._update_webhook_url()
-        self._log("Webhookサーバー停止")
+        self.var_status.set("受信停止中")
+        self._receiving = False
+        self._update_tray_icon()
+        if was_receiving:
+            self._log("受信を停止しました")
         self._save_config()
 
     # -----------------------------------------------------------------------
@@ -1326,42 +1340,10 @@ class LinePrintReceiver:
         self._log_safe("中継ポーリングを停止しました。")
 
     # -----------------------------------------------------------------------
-    # LINE Webhook処理
+    # イベント処理（中継ポーリング経由。署名検証は中継サーバー側で実施済み）
     # -----------------------------------------------------------------------
-    def _handle_webhook(self, body: bytes, signature: str):
-        secret = self.var_secret.get().strip()
-        if not secret:
-            self._log_safe("Channel Secretが未設定です。")
-            return
-
-        expected = base64.b64encode(
-            hmac.new(secret.encode(), body, hashlib.sha256).digest()
-        ).decode()
-
-        if not hmac.compare_digest(signature, expected):
-            self._log_safe("署名検証失敗 - 不正なリクエスト")
-            return
-
-        try:
-            data = json.loads(body)
-        except json.JSONDecodeError:
-            self._log_safe("JSON解析エラー")
-            return
-
-        events = data.get("events", [])
-        if not events:
-            self._log_safe("Webhook検証リクエスト受信 (正常)")
-            return
-
-        for event in events:
-            try:
-                self._dispatch_event(event)
-            except Exception as e:
-                # 個別イベントの想定外エラーでもサーバー全体は落とさない
-                self._log_safe(f"処理エラー: {e}")
-
     def _dispatch_event(self, event) -> str:
-        """1イベントを処理する（Webhook直受け・中継ポーリング共通）。
+        """1イベントを処理する。
 
         Returns:
             "done" : 画像パイプライン完了（印刷/返信の個別失敗は含む）
@@ -1405,15 +1387,15 @@ class LinePrintReceiver:
         return "done"
 
     def _process_image_event(self, event: dict) -> bool:
-        """1画像の処理フロー:
-        保存先決定 → 保存 → カラー印刷（部数）→
-        （印刷成功/失敗に関わらず）薬師丸用フォルダへコピー（設定時のみ）→
-        定型文返信（設定時のみ）。
+        """1画像の処理フロー（v1.3.0 順序変更）:
+        受信（DL）→ カラー印刷（一時ファイルから・部数指定）→
+        保存先フォルダへ保存 → 定型文返信（設定時のみ）。
+        **印刷に失敗しても保存は必ず実行**（画像消失防止が最優先）。
         印刷失敗・返信失敗は個別にログし、他工程を止めない。
 
         Returns:
             True  = パイプライン完了（印刷/返信の個別失敗は完了扱い）
-            False = 一時失敗（画像DL失敗・保存失敗）→ 中継モードで再試行対象
+            False = 一時失敗（画像DL失敗・未印刷での保存失敗）→ 再試行対象
         """
         msg_id, user_id, reply_token = routing.extract_event_fields(event)
 
@@ -1432,62 +1414,86 @@ class LinePrintReceiver:
             default_save_folder=self.var_default_folder.get(),
             default_copies=self._get_default_copies(),
             default_reply_message=self._get_default_reply(),
+            default_printer_name=self.var_printer.get(),
         )
         plan = routing.plan_pipeline(
             decision,
             print_enabled=self.var_print_enabled.get(),
-            printer_name=self.var_printer.get(),
-            yakushimaru_folder=self.var_yakushimaru.get(),
         )
 
         who = decision.account_name or display_name
         kind = "登録" if decision.is_registered else "未登録"
         self._log_safe(f"画像受信: {who} [{kind}] (msg: {msg_id})")
 
-        # --- ダウンロード ---
+        # --- ダウンロード（失敗時のみ全工程中止 = 再試行対象）---
         image_data, ext = self._download_image(msg_id)
         if image_data is None:
             return False
 
-        # --- 保存 ---
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         filename = f"LINE_{_safe_filename(display_name)}_{ts}_{msg_id[:8]}{ext}"
-        folder = plan.save_folder or os.path.join(self.app_dir, FALLBACK_SAVE_DIRNAME)
-        saved_path = self._save_image(folder, filename, image_data)
-        if saved_path is None:
-            # 保存に完全失敗（ディスク障害等）→ 印刷・薬師丸・返信は行わない
-            # （届いた事実だけ返信すると「保存済み」と誤解させるため）
-            self._log_safe("保存失敗のため後続工程（印刷・薬師丸・返信）を中止")
-            return False
 
-        # --- カラー印刷（部数指定）---
+        # --- カラー印刷（v1.3.0 フロー変更: 印刷 → 保存。一時ファイルから印刷）---
+        printed_attempted = False
+        tmp_path = None
         if plan.do_print:
             try:
-                printing.print_image_color(saved_path, plan.printer_name, plan.copies)
-                self._log_safe(f"印刷完了: {filename} × {plan.copies}部（カラー）")
-            except printing.PrintError as e:
-                self._log_safe(f"印刷失敗（後続工程は継続）: {e}")
+                fd, tmp_path = tempfile.mkstemp(prefix="lineprint_", suffix=ext)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(image_data)
             except Exception as e:
-                self._log_safe(f"印刷失敗（後続工程は継続）: {e}")
+                tmp_path = None
+                self._log_safe(f"一時ファイル作成失敗のため印刷をスキップ（保存は実行）: {e}")
+            if tmp_path:
+                printed_attempted = True
+                try:
+                    printing.print_image_color(tmp_path, plan.printer_name, plan.copies)
+                    pname = plan.printer_name or "(OSデフォルト)"
+                    self._log_safe(f"印刷完了: {filename} × {plan.copies}部（カラー / {pname}）")
+                except printing.PrintError as e:
+                    # 存在しないプリンター名（入替後）等もここに来る。保存・返信は継続
+                    self._log_safe(f"印刷失敗（保存・返信は継続）: {e}")
+                except Exception as e:
+                    self._log_safe(f"印刷失敗（保存・返信は継続）: {e}")
+        elif self.var_print_enabled.get() and decision.is_registered and not decision.print_enabled:
+            self._log_safe(f"印刷スキップ: {decision.account_name or decision.user_id[:8]} は印刷OFF設定"
+                           "（保存・返信は通常どおり）")
 
-        # --- 薬師丸用フォルダへコピー（印刷成否に関わらず、印刷工程の後）---
-        if plan.do_yakushimaru:
+        # --- 保存（印刷の成功/失敗に関わらず必ず実行。画像消失防止が最優先）---
+        folder = plan.save_folder or os.path.join(self.app_dir, FALLBACK_SAVE_DIRNAME)
+        saved_path = self._save_image(folder, filename, image_data)
+        fallback_dir = os.path.join(self.app_dir, FALLBACK_SAVE_DIRNAME)
+        if saved_path is None and os.path.normcase(folder) != os.path.normcase(fallback_dir):
+            # 指定保存先に失敗 → 予備フォルダへ退避（画像消失防止）
+            self._log_safe(f"保存先への保存に失敗 → 予備フォルダへ保存します: {fallback_dir}")
+            saved_path = self._save_image(fallback_dir, filename, image_data)
+
+        if saved_path is None:
+            if printed_attempted and tmp_path and os.path.isfile(tmp_path):
+                # 印刷は既に実行済み → 再試行すると二重印刷になるため完了扱い。
+                # 画像は一時ファイルに保全してパスをログ案内（消失させない）
+                self._log_safe(f"保存に失敗しました。画像を一時ファイルに保全しています: {tmp_path}")
+                return True
+            self._log_safe("保存失敗のため中止（次回再試行）")
+            return False
+
+        # 一時ファイル後始末（保存成功時のみ）
+        if tmp_path:
             try:
-                os.makedirs(plan.yakushimaru_folder, exist_ok=True)
-                shutil.copy2(saved_path, os.path.join(plan.yakushimaru_folder, filename))
-                self._log_safe(f"薬師丸用フォルダへコピー完了: {filename}")
-            except Exception as e:
-                self._log_safe(f"薬師丸用フォルダへのコピー失敗（後続工程は継続）: {e}")
+                os.remove(tmp_path)
+            except Exception:
+                pass
 
-        # --- 定型文返信（v1.2.0: 営業時間による分岐）---
+        # --- 定型文返信（営業時間・祝日による分岐）---
         # none  = 返信文が空（職員アカウント等）→ 返信もキュー投入もしない
         # reply = 営業時間内 + replyToken新鮮 → Reply APIで即時返信（無料）
-        # queue = 営業時間外 or token失効 → 保留キュー → 営業時間内にPush送信
+        # queue = 営業時間外/祝日休業 or token失効 → 保留キュー → 営業時間内にPush送信
         action = routing.decide_reply_action(
             plan.reply_message,
             datetime.now(),
             event.get("timestamp") if isinstance(event, dict) else None,
             self.business_hours,
+            respond_on_holidays=self.var_holiday_respond.get(),
         )
         if action == "reply":
             if reply_token:
@@ -1615,11 +1621,39 @@ class LinePrintReceiver:
     # -----------------------------------------------------------------------
     # 更新システム（GitHub Releases パッチ自動更新）
     # -----------------------------------------------------------------------
+    def _check_update_log(self):
+        """前回更新の適用失敗（updater.bat の robocopy 失敗）を起動時に検知して案内。"""
+        log_path = os.path.join(self.app_dir, "update_log.txt")
+        try:
+            if not os.path.isfile(log_path):
+                return
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read()
+            if "ROBOCOPY FAILED" in content:
+                self._log("前回の更新の適用に失敗しました。もう一度「更新を確認」を実行してください。")
+                # 再通知防止のため診断内容を保持したままリネーム
+                failed_path = os.path.join(self.app_dir, "update_log_failed.txt")
+                try:
+                    if os.path.isfile(failed_path):
+                        os.remove(failed_path)
+                    os.replace(log_path, failed_path)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     def _auto_check_update(self):
-        """起動時の自動更新チェック（UIには出さず無言で実行。ログのみ）"""
+        """起動時の自動更新チェック（無言で実行。ログのみ。新版時のみダイアログ）"""
         repo = (self._github_repo or "").strip() or DEFAULT_REPO
         self._log("更新確認中...")
         threading.Thread(target=self._check_update_worker, args=(repo, True), daemon=True).start()
+
+    def _manual_check_update(self):
+        """「更新を確認」ボタン: 手動更新チェック（結果をダイアログ表示）"""
+        repo = (self._github_repo or "").strip() or DEFAULT_REPO
+        self.btn_check_update_manual.configure(state="disabled")
+        self._log("更新を確認中...")
+        threading.Thread(target=self._check_update_worker, args=(repo, False), daemon=True).start()
 
     def _check_update_worker(self, repo: str, auto: bool = False):
         try:
@@ -1641,21 +1675,51 @@ class LinePrintReceiver:
         except Exception as e:
             self.root.after(0, self._on_update_error, str(e), auto)
 
+    def _window_visible(self) -> bool:
+        """メインウィンドウが可視状態か（withdrawn/iconic は不可視扱い）。"""
+        try:
+            return self.root.state() == "normal"
+        except Exception:
+            return False
+
     def _on_update_checked(self, remote_ver: str, zip_url, auto: bool = False):
+        if not auto:
+            self.btn_check_update_manual.configure(state="normal")
+
         if self._compare_versions(remote_ver, self._version) > 0:
             self._latest_version = remote_ver
             self._latest_zip_url = zip_url
             if zip_url:
                 self._log(f"新しいバージョン v{remote_ver} が見つかりました。")
-                # 更新がある時だけダイアログを出す
-                self._apply_update()
+                # B1: auto起点かつウィンドウ不可視（--autostart/トレイ格納中）では
+                # いかなるダイアログも出さない（不可視モーダルがTclループを塞ぎ、
+                # 受信自動開始・トレイ操作・返信フラッシュが全停止する事故防止）。
+                if auto and not self._window_visible():
+                    self._log("「更新を確認」ボタンから適用できます（受信は継続中）。")
+                else:
+                    self._apply_update(auto=auto)
             else:
                 self._log(f"新しいバージョン v{remote_ver} がありますが、更新ファイルが見つかりません。")
+                if not auto:
+                    messagebox.showinfo(
+                        "更新確認",
+                        f"新しいバージョン v{remote_ver} がありますが、\n更新ファイルが見つかりませんでした。")
         else:
             self._log("お使いのバージョンは最新です。")
+            if not auto:
+                messagebox.showinfo("更新確認", f"最新版です (v{self._version})")
 
     def _on_update_error(self, err: str, auto: bool = False):
         self._log(f"更新確認エラー: {err}")
+        if not auto:
+            self.btn_check_update_manual.configure(state="normal")
+        if auto or not self._window_visible():
+            # B1: auto起点・不可視中はログのみ（ダイアログ禁止）
+            return
+        # UI文言に技術用語（サービス名等）は出さない
+        messagebox.showerror(
+            "更新確認",
+            "更新の確認に失敗しました。\nネットワーク接続を確認してください。")
 
     @staticmethod
     def _compare_versions(a: str, b: str) -> int:
@@ -1670,12 +1734,17 @@ class LinePrintReceiver:
                 return x - y
         return len(pa) - len(pb)
 
-    def _apply_update(self):
+    def _apply_update(self, auto: bool = False):
         if not self._latest_zip_url:
+            return
+        # B1: 不可視中（--autostart/トレイ格納）はダイアログを出さない（多重防御）
+        if auto and not self._window_visible():
+            self._log("更新はウィンドウ表示中に「更新を確認」から適用できます。")
             return
         if not messagebox.askyesno("更新確認", f"v{self._latest_version} に更新しますか？\nアプリが再起動されます。"):
             self._log("更新をスキップしました。")
             return
+        self._apply_auto = auto
         self._log("更新をダウンロード中...")
         threading.Thread(target=self._apply_update_worker, daemon=True).start()
 
@@ -1706,16 +1775,42 @@ class LinePrintReceiver:
 
             app_dir = self.app_dir
             updater_path = os.path.join(app_dir, "updater.bat")
+            log_path = os.path.join(app_dir, "update_log.txt")
 
             exe_path = sys.executable if getattr(sys, 'frozen', False) else ""
+            exe_name = os.path.basename(exe_path) if exe_path else ""
 
-            bat_content = f'''@echo off
-chcp 65001 > nul
-echo Updating LINE Print Receiver...
-timeout /t 3 /nobreak > nul
-xcopy /s /y /q "{source_dir}\\*" "{app_dir}\\"
-rmdir /s /q "{tmp_dir}"
+            # 旧実装は「3秒固定待ち + xcopy」だったが、xcopy はロック中の
+            # ファイルに当たると全体を即中断する(exit 4)ため、アプリ終了が
+            # 3秒を超えると何もコピーされず旧バージョンのまま再起動する
+            # （Cloud Printer 2026-07-24 障害と同型の既知事故パターン）。
+            # → プロセス終了を tasklist ポーリング(最大60秒)で確認し、
+            #   robocopy(/R:10 /W:2 ファイル毎リトライ)で置換する。
+            bat_content = '@echo off\nchcp 65001 > nul\necho Updating LINE Print Receiver...\n'
+            if exe_name:
+                bat_content += f'''set WAITED=0
+:waitloop
+timeout /t 1 /nobreak > nul
+set /a WAITED+=1
+if %WAITED% GEQ 60 goto docopy
+tasklist /FI "IMAGENAME eq {exe_name}" 2>nul | find /i "{exe_name}" > nul
+if not errorlevel 1 goto waitloop
+:docopy
 '''
+            else:
+                bat_content += 'timeout /t 3 /nobreak > nul\n'
+            # 失敗時は staged source（展開済み新版）を削除せず残す
+            # → 再起動後のアプリが update_log.txt の失敗を検知して案内、
+            #   ユーザーが「更新を確認」で再適用できる
+            bat_content += (
+                f'robocopy "{source_dir}" "{app_dir}" /E /R:10 /W:2 /NFL /NDL /NP > "{log_path}" 2>&1\n'
+                f'if %ERRORLEVEL% GEQ 8 (\n'
+                f'  echo ROBOCOPY FAILED >> "{log_path}"\n'
+                f'  echo staged source kept: {source_dir} >> "{log_path}"\n'
+                f') else (\n'
+                f'  rmdir /s /q "{tmp_dir}"\n'
+                f')\n'
+            )
             if exe_path:
                 bat_content += f'start "" "{exe_path}"\n'
             bat_content += 'del "%~f0"\n'
@@ -1725,33 +1820,173 @@ rmdir /s /q "{tmp_dir}"
 
             self.root.after(0, self._launch_updater, updater_path)
         except Exception as e:
-            self.root.after(0, self._on_update_error, str(e), False)
+            # B1: 適用起点のautoフラグを伝搬（不可視中にダイアログを出さない）
+            self.root.after(0, self._on_update_error, str(e),
+                            getattr(self, "_apply_auto", False))
 
     def _launch_updater(self, updater_path: str):
         subprocess.Popen(
             ["cmd", "/c", updater_path],
             creationflags=subprocess.CREATE_NEW_CONSOLE,
         )
-        self._on_close()
+        self._quit_app()
+
+    # -----------------------------------------------------------------------
+    # タスクトレイ常駐（v1.3.0 / Cloud Printer 方式）
+    # -----------------------------------------------------------------------
+    def _create_tray_image(self):
+        """トレイアイコン画像を生成（LINE風の緑 + 白吹き出し + 状態ドット）"""
+        img = Image.new("RGB", (64, 64), "#06C755")
+        d = ImageDraw.Draw(img)
+        try:
+            d.rounded_rectangle([10, 14, 54, 44], radius=10, fill="white")
+        except AttributeError:  # 古いPillow
+            d.rectangle([10, 14, 54, 44], fill="white")
+        d.polygon([(20, 42), (30, 42), (18, 52)], fill="white")
+        d.ellipse([42, 42, 58, 58],
+                  fill="#1a7f37" if self._receiving else "#999999",
+                  outline="white", width=2)
+        return img
+
+    def _setup_tray(self):
+        """タスクトレイアイコンをセットアップ（pystray未導入なら何もしない）"""
+        if not HAS_TRAY:
+            self._log("トレイ常駐は無効です（pystray/Pillow 未導入）。×ボタンで終了します。")
+            return
+        try:
+            self._tray_icon = pystray.Icon(
+                "LinePrintReceiver",
+                self._create_tray_image(),
+                "LINE Print Receiver",
+                menu=pystray.Menu(
+                    # default=True → トレイアイコンのダブルクリックで「開く」
+                    pystray.MenuItem("開く", self._tray_show_window, default=True),
+                    pystray.Menu.SEPARATOR,
+                    pystray.MenuItem("終了", self._tray_quit),
+                ),
+            )
+            threading.Thread(target=self._tray_icon.run, daemon=True).start()
+        except Exception as e:
+            self._tray_icon = None
+            self._log(f"トレイアイコン初期化エラー: {e}")
+
+    def _update_tray_icon(self):
+        """受信状態に応じてトレイアイコン・ツールチップを更新"""
+        if self._tray_icon:
+            try:
+                self._tray_icon.icon = self._create_tray_image()
+                state = "受信中" if self._receiving else "停止中"
+                self._tray_icon.title = f"LINE Print Receiver - {state}"
+            except Exception:
+                pass
+
+    def _tray_show_window(self, icon=None, item=None):
+        """トレイ→ウィンドウ復帰（pystrayスレッドから root.after でメインスレッドへ）"""
+        self.root.after(0, self._show_window)
+
+    def _show_window(self):
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+        # モーダルダイアログが開いている場合はそちらを前面に
+        for w in self.root.winfo_children():
+            if isinstance(w, tk.Toplevel) and w.winfo_exists():
+                w.lift()
+                w.focus_force()
+                break
+
+    def _tray_quit(self, icon=None, item=None):
+        self.root.after(0, self._quit_app)
+
+    def _minimize_to_tray(self):
+        """×ボタン → トレイに格納（受信・印刷・返信キューは継続）"""
+        if not self._tray_icon:
+            # トレイが使えない環境では従来どおり完全終了
+            self._quit_app()
+            return
+        self.root.withdraw()
+        if not self._tray_hint_shown:
+            self._tray_hint_shown = True
+            self._log("タスクトレイに格納しました（受信・印刷・返信は継続します）")
+
+    def _quit_app(self):
+        """完全終了: サーバー停止 → トレイ停止 → destroy（二連打でも冪等）"""
+        if self._quitting:
+            return
+        self._quitting = True
+        try:
+            self._stop_server()
+            self._save_config()
+        except Exception:
+            pass
+        if self._tray_icon:
+            try:
+                self._tray_icon.stop()
+            except Exception:
+                pass
+            self._tray_icon = None
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+    # -----------------------------------------------------------------------
+    # 受信の自動開始（v1.3.0 / Cloud Printer _auto_start 方式）
+    # -----------------------------------------------------------------------
+    def _auto_start(self):
+        """起動時の受信自動開始（スタートアップ・手動起動の全経路）。
+        設定不備の場合はダイアログを出さずログしてスキップ。"""
+        if self._receiving:
+            return
+        secret = self.var_secret.get().strip()
+        token = self.var_token.get().strip()
+        if not secret or not token:
+            self._log("受信の自動開始をスキップ: Channel Secret / Access Token が未設定です")
+            return
+        self._log("起動時に受信を自動開始します")
+        self._start_server(auto=True)
 
     # -----------------------------------------------------------------------
     # メインループ
     # -----------------------------------------------------------------------
     def run(self):
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.protocol("WM_DELETE_WINDOW", self._minimize_to_tray)
+        self._setup_tray()
+        if self._autostart and not self._tray_icon:
+            # トレイが使えないのに非表示だと復帰手段がないため表示する
+            self.root.deiconify()
+        self.root.after(500, self._check_update_log)
         self.root.after(1000, self._auto_check_update)
+        # 受信の自動開始（--autostart 起動もトレイ常駐のまま 1.5 秒後に開始）
+        self.root.after(1500, self._auto_start)
         # 保留返信フラッシュ: 起動5秒後に初回（起動時が営業時間内なら即送信）→以降1分毎
         self.root.after(5000, self._pending_flush_tick)
         self.root.mainloop()
 
     def _on_close(self):
-        self._stop_server()
-        self._save_config()
-        self.root.destroy()
+        """後方互換エイリアス（完全終了）"""
+        self._quit_app()
 
 
 def main():
-    app = LinePrintReceiver()
+    autostart = "--autostart" in sys.argv
+
+    # --- 多重起動ガード（B2）---
+    if not _acquire_singleton_mutex():
+        if not autostart:
+            # 手動起動の2つ目 → 案内して終了
+            guard_root = tk.Tk()
+            guard_root.withdraw()
+            messagebox.showinfo(
+                "LINE Print Receiver",
+                "既に起動しています。\n"
+                "タスクトレイのアイコンをダブルクリック（またはメニューの「開く」）で\n"
+                "ウィンドウを表示できます。")
+            guard_root.destroy()
+        # --autostart の2つ目は無言終了（スタートアップ + 手動の重複起動等）
+        sys.exit(0)
+
+    app = LinePrintReceiver(autostart=autostart)
     app.run()
 
 
