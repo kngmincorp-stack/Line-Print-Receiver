@@ -43,10 +43,38 @@ adversarial シナリオ列挙（feedback-adversarial-pre-ship 準拠）
   「最低 1 に正規化」を採用（スキップではない）。
   理由: 薬局受付用途では「画像は届いたのに印刷されない」無言の欠落事故の方が、
   1部余分に出るより重大。GUI 側も Spinbox 最小値 1 で 0 を入力させない。
+
+===========================================================================
+v1.2.0 営業時間外の返信繰り延べ — adversarial シナリオ列挙
+===========================================================================
+
+【過剰発火系】（送ってはいけない/キューに入れてはいけないのに実行するケース）
+  C1. 返信文が空（職員アカウント想定）+ 営業時間外
+      → "none"。キューにも入れない（Push枠を消費しない。ユーザー明示要望）
+  C2. 返信文が空 + 営業時間内 → "none"
+  C3. 返信文が空白のみ → "none"
+  C4. 営業終了時刻ちょうど（18:00:00）→ 時間外扱い = "queue"（即時返信しない）
+      （境界方針: 開始は含む・終了は含まない。9:00〜18:00 なら 9:00発は営業内、18:00発は営業外）
+  C5. 曜日OFF日（日曜）の日中 → "queue"（時刻が営業時間帯でも曜日OFFなら時間外）
+  C6. 営業時間内でも event timestamp から 50 秒超過（token失効）
+      → "queue"（失効した replyToken で Reply API を呼ばない）
+  C7. キューへの同一 (userId, 本文) の重複投入 → 集約され1件のまま（重複Pushしない）
+
+【過小発火系】（送るべきなのに送らない/落とすケースの防止）
+  C8. 営業開始時刻ちょうど（9:00:00）+ token新鮮 → "reply"（即時・無料）
+  C9. 経過ちょうど 50 秒 → "reply"（境界は新鮮側。>50秒 で queue）
+  C10. 日跨ぎ営業時間（22:00〜02:00）の深夜1時 → 前日開始の窓として営業中 = "reply"
+  C11. event timestamp 欠落・不正 → "reply"
+      （方針: Webhook 直受けでは timestamp は常に付与される。欠落時は新鮮とみなし
+        無料の Reply を試行する。失敗してもログで検知でき、Push枠を浪費しない）
+  C12. 負の経過時間（時計ずれで未来の timestamp）→ "reply"（新鮮扱い）
+  C13. キュー滞留ちょうど7日 → 保持（破棄は「7日超」のみ）。7日+1秒 → 破棄
+  C14. business_hours 設定が壊れていても例外なし（デフォルト 月-土 9:00-18:00 に補正）
 ===========================================================================
 """
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Optional
 
 
@@ -122,16 +150,19 @@ def should_record_sender(event) -> bool:
 
     画像以外の message イベント（text/sticker 等）でも記録は行う
     （登録ダイアログの「先に相手から画像/メッセージを受信」UXを成立させるため）。
+    v1.2.0: follow（友だち追加）イベントも記録対象に追加
+    （友だち追加した時点で受信履歴に載り、登録ダイアログから選べる）。
     ただし記録のみで、印刷・保存・返信は classify_event が True の
     画像イベント以外では絶対に発火しない（品質ゲート維持）。
 
-    - message イベント以外（follow/postback 等）→ 記録しない
+    - message / follow 以外（unfollow/postback 等）→ 記録しない
+      （unfollow は「記録から削除せずログのみ」のためここでは False）
     - redelivery（再送）→ 記録もスキップ
     - source.userId 欠落（グループ発言等）→ 記録しない
     """
     if not isinstance(event, dict):
         return False
-    if event.get("type") != "message":
+    if event.get("type") not in ("message", "follow"):
         return False
     delivery_ctx = event.get("deliveryContext")
     if isinstance(delivery_ctx, dict) and delivery_ctx.get("isRedelivery"):
@@ -316,6 +347,193 @@ def plan_pipeline(decision: RoutingDecision,
         yakushimaru_folder=yaku,
         reply_message=decision.reply_message,
     )
+
+
+# ---------------------------------------------------------------------------
+# 営業時間（v1.2.0）
+# ---------------------------------------------------------------------------
+
+DAY_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]  # datetime.weekday() 順
+DEFAULT_BH_START = "09:00"
+DEFAULT_BH_END = "18:00"
+REPLY_TOKEN_MAX_AGE_SEC = 50   # replyToken の実用寿命（LINE仕様は約1分。安全側に50秒）
+PENDING_MAX_AGE_DAYS = 7       # 保留返信の破棄期限（これを「超えたら」破棄）
+
+
+def default_business_hours() -> dict:
+    """デフォルト営業時間: 月〜土 9:00-18:00、日曜休み。"""
+    bh = {}
+    for key in DAY_KEYS:
+        bh[key] = {
+            "open": key != "sun",
+            "start": DEFAULT_BH_START,
+            "end": DEFAULT_BH_END,
+        }
+    return bh
+
+
+def _parse_hhmm(value):
+    """"HH:MM" を 0〜1439 の分に変換。不正なら None。"""
+    if not isinstance(value, str):
+        return None
+    parts = value.strip().split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        h, m = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        return None
+    return h * 60 + m
+
+
+def normalize_business_hours(value) -> dict:
+    """config の business_hours を完全な形に補正する（→ C14）。
+
+    - 全体が dict でない → デフォルト（月-土 9:00-18:00）
+    - 曜日エントリ欠落/非dict → その曜日はデフォルト
+    - start/end が不正な時刻文字列 → デフォルト時刻に補正
+      （「常に休業」側に倒すと返信キューが永久に流れないため、時刻のみ補正）
+    """
+    defaults = default_business_hours()
+    if not isinstance(value, dict):
+        return defaults
+    out = {}
+    for key in DAY_KEYS:
+        d = value.get(key)
+        base = defaults[key]
+        if not isinstance(d, dict):
+            out[key] = dict(base)
+            continue
+        start = d.get("start")
+        end = d.get("end")
+        out[key] = {
+            "open": bool(d.get("open", base["open"])),
+            "start": start if _parse_hhmm(start) is not None else DEFAULT_BH_START,
+            "end": end if _parse_hhmm(end) is not None else DEFAULT_BH_END,
+        }
+    return out
+
+
+def is_business_open(now_dt: datetime, business_hours) -> bool:
+    """now_dt が営業時間内かを判定する。
+
+    - 境界方針: 開始時刻は含む・終了時刻は含まない（9:00〜18:00 →
+      9:00:00 は営業中、18:00:00 は営業外）→ C4, C8
+    - 日跨ぎ（start > end、例 22:00〜02:00）に対応: 窓は「開始日の open フラグ」に
+      属する。土曜 22:00〜02:00 なら日曜 1:00 も営業中（土曜の窓の続き）→ C10
+    - start == end の日は営業なし扱い
+    """
+    bh = normalize_business_hours(business_hours)
+    t = now_dt.hour * 60 + now_dt.minute
+    for offset in (0, 1):
+        day = DAY_KEYS[(now_dt.weekday() - offset) % 7]
+        d = bh[day]
+        if not d["open"]:
+            continue
+        s = _parse_hhmm(d["start"])
+        e = _parse_hhmm(d["end"])
+        if s is None or e is None or s == e:
+            continue
+        if offset == 0:
+            if s < e:
+                if s <= t < e:
+                    return True
+            else:  # 日跨ぎ: 当日は start〜24:00 の部分
+                if t >= s:
+                    return True
+        else:      # 前日の日跨ぎ窓: 0:00〜end の部分
+            if s > e and t < e:
+                return True
+    return False
+
+
+def decide_reply_action(reply_message, now_dt: datetime, event_timestamp_ms,
+                        business_hours,
+                        token_max_age_sec=REPLY_TOKEN_MAX_AGE_SEC) -> str:
+    """返信の扱いを決定する純粋関数。
+
+    Returns:
+        "none"  : 返信しない・キューにも入れない（返信文が空。Push枠を消費しない → C1-C3）
+        "reply" : Reply API で即時返信（営業時間内 + replyToken 新鮮。無料・無制限）
+        "queue" : pending_replies へ永続キュー（営業時間外、または token 失効 → C4-C6）
+                  → 営業時間内の毎分フラッシュで Push API 送信
+
+    timestamp の方針（C11, C12）:
+        - event_timestamp_ms はLINEイベントの timestamp（ms epoch）
+        - 欠落・不正 → 新鮮とみなし "reply"（無料の Reply を試行。失敗はログで検知）
+        - 負の経過時間（時計ずれ）→ 新鮮扱い
+    """
+    if resolve_reply(reply_message) is None:
+        return "none"
+    if not is_business_open(now_dt, business_hours):
+        return "queue"
+    try:
+        ts = float(event_timestamp_ms) / 1000.0
+    except (TypeError, ValueError):
+        return "reply"  # timestamp 欠落 → 新鮮扱い（→ C11）
+    age = now_dt.timestamp() - ts
+    if age > token_max_age_sec:
+        return "queue"  # token 失効 → キュー経由で Push（→ C6）
+    return "reply"      # 負の age も新鮮扱い（→ C12）
+
+
+# ---------------------------------------------------------------------------
+# 保留返信キュー（pending_replies）
+# ---------------------------------------------------------------------------
+
+def add_pending_reply(pending, user_id, message, received_iso) -> list:
+    """保留返信キューへ追加した新しいリストを返す（非破壊）。
+
+    - 同一 (userId, 本文) は集約して1件のまま（最初の受信日時を保持）→ C7
+      夜間に同じ相手から複数枚届いても Push は1通
+    - userId 空・本文空は追加しない（→ C1: 職員アカウントはここに到達しない設計だが二重防御）
+    - pending が壊れていても例外なし
+    """
+    base = [p for p in pending if isinstance(p, dict)] if isinstance(pending, list) else []
+    uid = normalize_user_id(user_id)
+    msg = message if isinstance(message, str) else ""
+    if not uid or not msg.strip():
+        return base
+    for p in base:
+        if p.get("user_id") == uid and p.get("message") == msg:
+            return base  # 集約（既存 = 最古の received を保持）
+    return base + [{"user_id": uid, "message": msg,
+                    "received": received_iso if isinstance(received_iso, str) else ""}]
+
+
+def select_pending_to_send(pending, now_dt: datetime, business_hours,
+                           max_age_days=PENDING_MAX_AGE_DAYS) -> tuple:
+    """保留返信キューから (送信対象, 破棄対象, 保持) に振り分ける（非破壊）。
+
+    - 破棄: 受信から max_age_days を「超えた」もの（ちょうど7日は保持 → C13）、
+      received 不正、userId/本文が空のエントリ
+    - 送信: 営業時間内のときのみ。時間外は全て保持
+    - 送信失敗分は呼び出し側が保持リストへ戻す（次回フラッシュでリトライ）
+    """
+    to_send, to_discard, keep = [], [], []
+    items = [p for p in pending if isinstance(p, dict)] if isinstance(pending, list) else []
+    open_now = is_business_open(now_dt, business_hours)
+    for p in items:
+        uid = normalize_user_id(p.get("user_id"))
+        msg = p.get("message") if isinstance(p.get("message"), str) else ""
+        if not uid or not msg.strip():
+            to_discard.append(p)
+            continue
+        try:
+            received = datetime.fromisoformat(str(p.get("received")))
+        except (TypeError, ValueError):
+            to_discard.append(p)  # 受信日時不明 → 滞留期限を判定できないため破棄
+            continue
+        if now_dt - received > timedelta(days=max_age_days):
+            to_discard.append(p)  # 7日超は破棄（→ C13）
+            continue
+        if open_now:
+            to_send.append(p)
+        else:
+            keep.append(p)
+    return to_send, to_discard, keep
 
 
 # ---------------------------------------------------------------------------

@@ -23,7 +23,7 @@ import json
 import urllib.error
 import urllib.request
 
-USER_AGENT = "LinePrintReceiver/1.1"
+USER_AGENT = "LinePrintReceiver/1.2"
 KV_PREFIX = "evt:"
 MAX_FAILS = 5           # 同一イベントの処理失敗をこの回数で諦めてACK
 PROCESSED_MAX = 2000    # 処理済み messageId リストの上限（FIFOローテーション）

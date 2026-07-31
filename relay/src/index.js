@@ -20,6 +20,7 @@
 const KV_PREFIX = "evt:";
 const KV_TTL_SECONDS = 86400; // 24h
 const POLL_LIMIT = 100;
+const RELAY_EVENT_TYPES = new Set(["message", "follow", "unfollow"]);
 
 function jsonResponse(status, obj) {
   return new Response(JSON.stringify(obj), {
@@ -89,13 +90,16 @@ async function handleWebhook(request, env) {
   const events = Array.isArray(data && data.events) ? data.events : [];
   let stored = 0;
   for (const ev of events) {
-    // message イベントのみ中継（text も含む: PC 側の受信履歴記録に必要）。
+    // 中継対象: message（text も含む: PC 側の受信履歴記録に必要）と
+    // follow / unfollow（v1.2.0: 友だち追加の自動記録用）。
     // 画像本体は含まれない（messageId のみ。DL は PC が LINE Content API へ直接）
-    if (!ev || typeof ev !== "object" || ev.type !== "message") continue;
+    if (!ev || typeof ev !== "object" || !RELAY_EVENT_TYPES.has(ev.type)) continue;
     const msgId =
       ev.message && ev.message.id
         ? String(ev.message.id)
-        : Math.random().toString(36).slice(2, 10);
+        : ev.webhookEventId
+          ? String(ev.webhookEventId)
+          : Math.random().toString(36).slice(2, 10);
     const key = `${KV_PREFIX}${Date.now()}_${msgId}`;
     await env.EVENTS.put(key, JSON.stringify(ev), {
       expirationTtl: KV_TTL_SECONDS,

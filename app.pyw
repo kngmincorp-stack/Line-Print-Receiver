@@ -17,6 +17,7 @@ import threading
 import tempfile
 import urllib.request
 import urllib.error
+import urllib.parse
 import zipfile
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
@@ -44,6 +45,9 @@ except ImportError:
 # ---------------------------------------------------------------------------
 CONFIG_FILE = "config.json"
 PROCESSED_FILE = "processed_ids.json"  # 二重印刷防止用の処理済みmessageId永続化
+PENDING_FILE = "pending_replies.json"  # 営業時間外の保留返信キュー（永続化）
+PENDING_FLUSH_INTERVAL_MS = 60 * 1000  # 保留返信のフラッシュ間隔（1分）
+FOLLOWERS_FETCH_CAP = 500              # 友だち一覧の表示名解決の上限（レート配慮）
 VERSION_FILE = "VERSION"
 LINE_API_BASE = "https://api.line.me"
 LINE_DATA_API_BASE = "https://api-data.line.me"
@@ -126,7 +130,7 @@ class AccountDialog(tk.Toplevel):
     （userId 手打ち不要のUX）。編集時は userId 固定。
     """
 
-    def __init__(self, parent, known_senders, registered_ids, account=None):
+    def __init__(self, parent, known_senders, registered_ids, account=None, app=None):
         super().__init__(parent)
         self.title("アカウント編集" if account else "アカウント追加（受信履歴から選択）")
         self.resizable(False, False)
@@ -135,6 +139,9 @@ class AccountDialog(tk.Toplevel):
 
         self.result = None
         self._is_edit = account is not None
+        self._app = app                      # 友だち一覧取得・known_sendersマージ用
+        self._registered_ids = set(registered_ids or [])
+        self._fetching = False
         self._history_rows = []  # [(user_id, display_name, last_received)]
 
         acc = account or {}
@@ -187,9 +194,19 @@ class AccountDialog(tk.Toplevel):
 
             self.tree_hist.bind("<<TreeviewSelect>>", self._on_history_select)
 
+            row_fetch = ttk.Frame(self)
+            row_fetch.pack(fill="x", padx=12, pady=(2, 0))
+            self._btn_fetch = ttk.Button(row_fetch, text="友だち一覧から取得",
+                                         command=self._fetch_followers)
+            self._btn_fetch.pack(side="left")
+            self._fetch_status = tk.StringVar(value="")
+            ttk.Label(row_fetch, textvariable=self._fetch_status,
+                      foreground="gray").pack(side="left", padx=(8, 0))
+
             if not self._history_rows:
-                ttk.Label(self, text="※ 受信履歴がありません。先に相手から画像/メッセージを受信してください。",
-                          foreground="#c62828").pack(padx=12, anchor="w")
+                ttk.Label(self, text="※ 受信履歴がありません。相手から画像/メッセージを受信するか、\n"
+                                     "　「友だち一覧から取得」をお試しください。",
+                          foreground="#c62828", justify="left").pack(padx=12, anchor="w")
 
         frm = ttk.LabelFrame(self, text="アカウント設定")
         frm.pack(fill="x", padx=10, pady=4)
@@ -235,6 +252,146 @@ class AccountDialog(tk.Toplevel):
         self.var_user_id.set(uid)
         if not self.var_display_name.get().strip():
             self.var_display_name.set(name)
+
+    # --- 友だち一覧からの取得（v1.2.0） ---
+    def _fetch_followers(self):
+        """GET /v2/bot/followers/ids で友だち一覧を取得し、表示名を解決して
+        受信履歴（known_senders）へマージする。
+
+        注意: この API は LINE 認証済み（青バッジ）/プレミアムアカウント限定。
+        未認証アカウントでは 403 等になるため、エラーで落とさず日本語で案内する。
+        """
+        if self._fetching or self._app is None:
+            return
+        token = self._app.var_token.get().strip()
+        if not token:
+            messagebox.showwarning(
+                "友だち一覧",
+                "先に「LINE API設定」タブで Channel Access Token を設定してください。",
+                parent=self)
+            return
+        self._fetching = True
+        self._btn_fetch.configure(state="disabled")
+        self._fetch_status.set("友だち一覧を取得中...")
+        threading.Thread(target=self._fetch_followers_worker,
+                         args=(token,), daemon=True).start()
+
+    def _ui_alive(self) -> bool:
+        try:
+            return bool(self.winfo_exists())
+        except Exception:
+            return False
+
+    def _fetch_followers_worker(self, token: str):
+        try:
+            # --- followers/ids（ページネーション: next start token 対応） ---
+            user_ids = []
+            start = None
+            while True:
+                url = f"{LINE_API_BASE}/v2/bot/followers/ids?limit=1000"
+                if start:
+                    url += f"&start={urllib.parse.quote(start)}"
+                req = urllib.request.Request(url, headers={
+                    "Authorization": f"Bearer {token}"})
+                with urllib.request.urlopen(req, timeout=20, context=_ssl_ctx) as resp:
+                    data = json.loads(resp.read())
+                ids = data.get("userIds", [])
+                if isinstance(ids, list):
+                    user_ids.extend([u for u in ids if isinstance(u, str)])
+                start = data.get("next")
+                if not start or len(user_ids) >= FOLLOWERS_FETCH_CAP:
+                    break
+        except urllib.error.HTTPError as e:
+            if e.code in (400, 403, 404):
+                # 未認証アカウント → エラーで落とさず案内（仕様）
+                self.after(0, self._show_followers_unavailable)
+            else:
+                self.after(0, self._on_fetch_error, f"HTTP {e.code}")
+            return
+        except Exception as e:
+            self.after(0, self._on_fetch_error, str(e))
+            return
+
+        # --- 表示名解決（レート配慮で逐次 + 進捗表示） ---
+        targets = user_ids[:FOLLOWERS_FETCH_CAP]
+        resolved = {}
+        total = len(targets)
+        for i, uid in enumerate(targets):
+            if not self._ui_alive():
+                return
+            name = self._app._get_display_name(uid)
+            resolved[uid] = name or uid[:8]
+            if (i + 1) % 5 == 0 or i + 1 == total:
+                self.after(0, self._set_fetch_status_safe,
+                           f"表示名を取得中... {i + 1}/{total}")
+        capped = len(user_ids) > FOLLOWERS_FETCH_CAP
+        self.after(0, self._on_followers_fetched, resolved, capped)
+
+    def _set_fetch_status_safe(self, text: str):
+        if self._ui_alive():
+            self._fetch_status.set(text)
+
+    def _show_followers_unavailable(self):
+        self._fetching = False
+        if not self._ui_alive():
+            return
+        self._btn_fetch.configure(state="normal")
+        self._fetch_status.set("")
+        messagebox.showinfo(
+            "友だち一覧",
+            "この機能はLINE認証済みアカウント限定です。\n\n"
+            "未認証アカウントの場合は、相手に一度メッセージ（画像やテキスト）を\n"
+            "送ってもらうと受信履歴に自動記録されます。\n"
+            "また、新規の友だち追加も自動で受信履歴に記録されます。",
+            parent=self)
+
+    def _on_fetch_error(self, err: str):
+        self._fetching = False
+        if not self._ui_alive():
+            return
+        self._btn_fetch.configure(state="normal")
+        self._fetch_status.set("")
+        messagebox.showerror("友だち一覧", f"取得に失敗しました: {err}", parent=self)
+
+    def _on_followers_fetched(self, resolved: dict, capped: bool):
+        self._fetching = False
+        if not self._ui_alive():
+            return
+        self._btn_fetch.configure(state="normal")
+
+        # known_senders へマージ（既存の最終受信日時は保持）
+        if self._app is not None:
+            ks = self._app.known_senders
+            for uid, name in resolved.items():
+                prev = ks.get(uid) if isinstance(ks.get(uid), dict) else {}
+                ks = routing.update_known_senders(
+                    ks, uid, name, prev.get("last_received", ""))
+            self._app.known_senders = ks
+            self._app._save_config()
+
+        # ダイアログの履歴一覧を再構築（未登録のみ）
+        merged = self._app.known_senders if self._app is not None else {}
+        self._history_rows = []
+        for uid, info in merged.items():
+            if uid in self._registered_ids:
+                continue
+            info = info if isinstance(info, dict) else {}
+            self._history_rows.append((
+                uid,
+                info.get("display_name", uid[:8]),
+                info.get("last_received", ""),
+            ))
+        self._history_rows.sort(key=lambda r: r[2], reverse=True)
+
+        for item in self.tree_hist.get_children():
+            self.tree_hist.delete(item)
+        for uid, name, last in self._history_rows:
+            self.tree_hist.insert("", "end", values=(name, last, uid))
+
+        note = f"友だち {len(resolved)}名 を一覧へ反映しました"
+        if capped:
+            note += f"（{FOLLOWERS_FETCH_CAP}名で打ち切り）"
+        self._fetch_status.set(note)
 
     def _browse_folder(self):
         d = filedialog.askdirectory(parent=self, title="保存先フォルダを選択")
@@ -306,6 +463,12 @@ class LinePrintReceiver:
         self._processed_lock = threading.Lock()
         self._processed_ids = self._load_processed_ids()
 
+        # 営業時間・保留返信（v1.2.0）
+        self.business_hours = routing.default_business_hours()
+        self._pending_lock = threading.Lock()
+        self._pending_replies = self._load_pending_replies()
+        self._flush_running = False
+
         # データ
         self.accounts: list = []          # 登録アカウント（dictのリスト）
         self.known_senders: dict = {}     # 受信履歴 userId -> {display_name, last_received}
@@ -345,6 +508,7 @@ class LinePrintReceiver:
         self._build_tab_line(notebook)
         self._build_tab_accounts(notebook)
         self._build_tab_general(notebook)
+        self._build_tab_hours(notebook)
         self._build_tab_log(notebook)
         self._build_bottom_bar()
 
@@ -527,7 +691,53 @@ class LinePrintReceiver:
         ttk.Button(tab, text="設定を保存", command=self._save_settings_clicked).pack(
             padx=8, pady=8, anchor="e")
 
-    # --- タブ4: ログ ---
+    # --- タブ4: 営業時間 ---
+    def _build_tab_hours(self, nb):
+        tab = ttk.Frame(nb)
+        nb.add(tab, text=" 営業時間 ")
+
+        ttk.Label(tab, text="営業時間外に届いた画像は「保存・印刷・薬師丸コピー」だけ即実行し、\n"
+                            "定型文返信は翌営業日（営業時間開始後）にまとめて送信します。",
+                  justify="left").pack(padx=10, pady=(10, 4), anchor="w")
+
+        frm = ttk.LabelFrame(tab, text="曜日毎の営業時間")
+        frm.pack(fill="x", padx=8, pady=4)
+
+        self.bh_vars = {}
+        day_labels = [("mon", "月"), ("tue", "火"), ("wed", "水"), ("thu", "木"),
+                      ("fri", "金"), ("sat", "土"), ("sun", "日")]
+        bh = routing.normalize_business_hours(self.business_hours)
+        for i, (key, label) in enumerate(day_labels):
+            d = bh[key]
+            v_open = tk.BooleanVar(value=d["open"])
+            v_start = tk.StringVar(value=d["start"])
+            v_end = tk.StringVar(value=d["end"])
+            self.bh_vars[key] = (v_open, v_start, v_end)
+
+            ttk.Checkbutton(frm, text=f"{label}曜日  営業", variable=v_open).grid(
+                row=i, column=0, sticky="w", padx=(10, 16), pady=2)
+            ttk.Entry(frm, textvariable=v_start, width=7, justify="center").grid(
+                row=i, column=1, padx=2, pady=2)
+            ttk.Label(frm, text="〜").grid(row=i, column=2, padx=2)
+            ttk.Entry(frm, textvariable=v_end, width=7, justify="center").grid(
+                row=i, column=3, padx=2, pady=2)
+        ttk.Label(frm, text="※ 時刻は HH:MM 形式（例 09:00）。不正な値は 09:00〜18:00 に自動補正されます。\n"
+                            "※ 開始時刻ちょうどは営業中、終了時刻ちょうどは営業外の扱いです。",
+                  foreground="gray", justify="left").grid(
+            row=len(day_labels), column=0, columnspan=4, sticky="w", padx=10, pady=(4, 6))
+
+        note = ttk.LabelFrame(tab, text="ご注意（LINE公式アカウントのメッセージ枠）")
+        note.pack(fill="x", padx=8, pady=4)
+        ttk.Label(note, text="・営業時間内の即時返信（Reply）は無料・無制限です。\n"
+                             "・営業時間外に保留した返信の送信（Push）は、無料プランの月200通枠を消費します。\n"
+                             "・同じ相手からの同一文面の保留返信は1通に集約されます。\n"
+                             "・保留から7日を超えた返信は送信せず破棄されます（ログに記録）。",
+                  justify="left").pack(padx=10, pady=6, anchor="w")
+
+        ttk.Button(tab, text="設定を保存", command=self._save_settings_clicked).pack(
+            padx=8, pady=8, anchor="e")
+
+    # --- タブ5: ログ ---
     def _build_tab_log(self, nb):
         tab = ttk.Frame(nb)
         nb.add(tab, text=" ログ ")
@@ -606,7 +816,7 @@ class LinePrintReceiver:
 
     def _add_account(self):
         registered = {a.get("user_id", "") for a in self.accounts}
-        dlg = AccountDialog(self.root, dict(self.known_senders), registered)
+        dlg = AccountDialog(self.root, dict(self.known_senders), registered, app=self)
         self.root.wait_window(dlg)
         if dlg.result:
             if dlg.result["user_id"] in registered:
@@ -674,6 +884,8 @@ class LinePrintReceiver:
             mode = cfg.get("receive_mode", "relay")
             self.var_receive_mode.set(mode if mode in ("relay", "ngrok") else "relay")
             self._relay_url = (cfg.get("relay_url") or "").strip() or DEFAULT_RELAY_URL
+            self.business_hours = routing.normalize_business_hours(
+                cfg.get("business_hours"))
             self.accounts = [a for a in cfg.get("accounts", []) if isinstance(a, dict)]
             self.var_default_folder.set(cfg.get("default_save_folder", ""))
             try:
@@ -717,7 +929,26 @@ class LinePrintReceiver:
             "print_enabled": self.var_print_enabled.get(),
             "known_senders": dict(self.known_senders),
             "github_repo": self._github_repo,
+            "business_hours": self._collect_business_hours(),
         }
+
+    def _collect_business_hours(self) -> dict:
+        """営業時間タブのUI値から business_hours を構築（UI未構築時は現値）。"""
+        if not hasattr(self, "bh_vars"):
+            return routing.normalize_business_hours(self.business_hours)
+        raw = {}
+        for key, (v_open, v_start, v_end) in self.bh_vars.items():
+            try:
+                raw[key] = {
+                    "open": bool(v_open.get()),
+                    "start": v_start.get().strip(),
+                    "end": v_end.get().strip(),
+                }
+            except Exception:
+                pass
+        bh = routing.normalize_business_hours(raw)
+        self.business_hours = bh
+        return bh
 
     def _save_config(self):
         cfg = self._collect_config()
@@ -756,6 +987,122 @@ class LinePrintReceiver:
     def _is_processed(self, message_id: str) -> bool:
         with self._processed_lock:
             return relay_client.is_processed(self._processed_ids, message_id)
+
+    # -----------------------------------------------------------------------
+    # 保留返信キュー（営業時間外の返信繰り延べ / v1.2.0）
+    # -----------------------------------------------------------------------
+    def _load_pending_replies(self) -> list:
+        path = os.path.join(self.app_dir, PENDING_FILE)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return [p for p in data if isinstance(p, dict)]
+        except Exception:
+            pass
+        return []
+
+    def _save_pending_replies_locked(self):
+        """_pending_lock 保持中に呼ぶこと。"""
+        try:
+            path = os.path.join(self.app_dir, PENDING_FILE)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(self._pending_replies, f, ensure_ascii=False, indent=1)
+        except Exception:
+            pass  # 永続化失敗してもメモリ上のキューは機能する
+
+    def _queue_pending_reply(self, user_id: str, message: str):
+        """保留返信キューへ追加（同一 userId+本文 は1通に集約）。"""
+        if not user_id or not (message or "").strip():
+            return
+        with self._pending_lock:
+            before = len(self._pending_replies)
+            self._pending_replies = routing.add_pending_reply(
+                self._pending_replies, user_id, message,
+                datetime.now().isoformat(timespec="seconds"))
+            added = len(self._pending_replies) > before
+            self._save_pending_replies_locked()
+        if added:
+            self._log_safe(f"返信を保留キューに追加しました（{user_id[:8]}...）")
+        else:
+            self._log_safe("同一内容の保留返信があるため集約しました（送信は1通のみ）")
+
+    def _pending_flush_tick(self):
+        """1分毎の保留返信フラッシュ（メインスレッド。実送信はワーカーへ）。"""
+        self.root.after(PENDING_FLUSH_INTERVAL_MS, self._pending_flush_tick)
+        if self._flush_running:
+            return
+        token = self.var_token.get().strip()
+        if not token:
+            return
+        with self._pending_lock:
+            if not self._pending_replies:
+                return
+        self._flush_running = True
+        threading.Thread(target=self._flush_pending_worker,
+                         args=(token,), daemon=True).start()
+
+    def _flush_pending_worker(self, token: str):
+        try:
+            with self._pending_lock:
+                snapshot = list(self._pending_replies)
+
+            to_send, to_discard, keep = routing.select_pending_to_send(
+                snapshot, datetime.now(), self.business_hours)
+
+            for p in to_discard:
+                uid = str(p.get("user_id", ""))[:8]
+                self._log_safe(f"保留返信を破棄しました（7日超過または不正）: {uid}...")
+
+            failed = []
+            sent = 0
+            for p in to_send:
+                if self._send_push(token, p.get("user_id", ""), p.get("message", "")):
+                    sent += 1
+                else:
+                    failed.append(p)  # 次回フラッシュでリトライ
+            if sent:
+                self._log_safe(f"保留していた返信を {sent}件 送信しました（Push）")
+
+            with self._pending_lock:
+                # フラッシュ中に新規追加された分を失わないようマージ
+                snapshot_keys = {(p.get("user_id"), p.get("message")) for p in snapshot}
+                new_items = [p for p in self._pending_replies
+                             if (p.get("user_id"), p.get("message")) not in snapshot_keys]
+                self._pending_replies = keep + failed + new_items
+                self._save_pending_replies_locked()
+        except Exception as e:
+            self._log_safe(f"保留返信フラッシュエラー: {e}")
+        finally:
+            self._flush_running = False
+
+    def _send_push(self, token: str, user_id: str, text: str) -> bool:
+        """Push API でテキストを送信。成功 True / 失敗 False（ログのみ）。
+
+        注意: Push は無料プラン月200通枠を消費（Reply は無制限）。
+        """
+        if not token or not user_id or not (text or "").strip():
+            return False
+        url = f"{LINE_API_BASE}/v2/bot/message/push"
+        payload = json.dumps({
+            "to": user_id,
+            "messages": [{"type": "text", "text": text}]
+        }).encode()
+        req = urllib.request.Request(url, data=payload, headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json"
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=15, context=_ssl_ctx):
+                pass
+            return True
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="replace")
+            self._log_safe(f"保留返信のPush送信エラー ({e.code}): {body[:120]}")
+            return False
+        except Exception as e:
+            self._log_safe(f"保留返信のPush送信エラー: {e}")
+            return False
 
     # -----------------------------------------------------------------------
     # Webhookサーバー
@@ -1024,16 +1371,24 @@ class LinePrintReceiver:
         ok, reason = routing.classify_event(event)
         if not ok:
             # 画像以外は保存・印刷・返信を一切発火させない。
-            # ただし text 等の message イベントは受信履歴への記録のみ行う
-            # （登録ダイアログの「画像/メッセージを受信してください」UXと整合）。
+            # ただし text 等の message イベントと follow（友だち追加）は
+            # 受信履歴への記録のみ行う（登録ダイアログのUXと整合）。
+            etype = event.get("type") if isinstance(event, dict) else ""
             if routing.should_record_sender(event):
                 try:
                     _, uid, _ = routing.extract_event_fields(event)
                     name = self._get_display_name(uid)
                     self._record_sender(uid, name)
+                    if etype == "follow":
+                        self._log_safe(
+                            f"友だち追加: {name or uid[:8]} を受信履歴に記録しました")
                 except Exception as e:
                     self._log_safe(f"受信履歴記録エラー: {e}")
-            if isinstance(event, dict) and event.get("type") == "message":
+            if etype == "unfollow":
+                # 記録からは削除しない（ログのみ）
+                _, uid, _ = routing.extract_event_fields(event)
+                self._log_safe(f"友だち解除を受信: {uid[:8]}...（受信履歴は保持）")
+            if etype == "message":
                 self._log_safe(f"スキップ: {reason}")
             return "skip"
 
@@ -1124,11 +1479,25 @@ class LinePrintReceiver:
             except Exception as e:
                 self._log_safe(f"薬師丸用フォルダへのコピー失敗（後続工程は継続）: {e}")
 
-        # --- 定型文返信（設定時のみ）---
-        # replyToken は約1分で失効するため、中継経由の遅延・再試行では
-        # 返信だけ失敗することがある（_send_reply がログのみで継続）
-        if plan.reply_message and reply_token:
-            self._send_reply(reply_token, plan.reply_message)
+        # --- 定型文返信（v1.2.0: 営業時間による分岐）---
+        # none  = 返信文が空（職員アカウント等）→ 返信もキュー投入もしない
+        # reply = 営業時間内 + replyToken新鮮 → Reply APIで即時返信（無料）
+        # queue = 営業時間外 or token失効 → 保留キュー → 営業時間内にPush送信
+        action = routing.decide_reply_action(
+            plan.reply_message,
+            datetime.now(),
+            event.get("timestamp") if isinstance(event, dict) else None,
+            self.business_hours,
+        )
+        if action == "reply":
+            if reply_token:
+                self._send_reply(reply_token, plan.reply_message)
+            else:
+                # replyToken 欠落（通常発生しない）→ Push経由で送る
+                self._queue_pending_reply(decision.user_id, plan.reply_message)
+        elif action == "queue":
+            self._queue_pending_reply(decision.user_id, plan.reply_message)
+            self._log_safe("営業時間外（または返信期限切れ）のため、返信は営業時間内にまとめて送信します")
 
         return True
 
@@ -1371,6 +1740,8 @@ rmdir /s /q "{tmp_dir}"
     def run(self):
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(1000, self._auto_check_update)
+        # 保留返信フラッシュ: 起動5秒後に初回（起動時が営業時間内なら即送信）→以降1分毎
+        self.root.after(5000, self._pending_flush_tick)
         self.root.mainloop()
 
     def _on_close(self):
