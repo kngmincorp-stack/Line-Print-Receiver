@@ -1,0 +1,1244 @@
+"""LINE Print Receiver - メインアプリケーション
+
+LINE で画像を受信 → 保存 → カラー印刷 → 薬師丸用フォルダへコピー → 定型文自動返信。
+ベース: LINE Image Receiver（Webhook受信・ngrok自動トンネル・GitHub自動更新）
+振り分けロジックは routing.py（純粋関数）、印刷は printing.py に分離。
+"""
+import os
+import ssl
+import subprocess
+import sys
+import json
+import hmac
+import hashlib
+import base64
+import shutil
+import threading
+import tempfile
+import urllib.request
+import urllib.error
+import zipfile
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from datetime import datetime
+
+# SSL証明書の設定（PyInstaller EXE対応）
+try:
+    import certifi
+    _ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+except Exception:
+    _ssl_ctx = ssl._create_unverified_context()
+
+import tkinter as tk
+from tkinter import ttk, filedialog, scrolledtext, messagebox
+
+import routing
+import printing
+
+try:
+    from pyngrok import ngrok, conf
+    HAS_NGROK = True
+except ImportError:
+    HAS_NGROK = False
+
+# ---------------------------------------------------------------------------
+CONFIG_FILE = "config.json"
+VERSION_FILE = "VERSION"
+LINE_API_BASE = "https://api.line.me"
+LINE_DATA_API_BASE = "https://api-data.line.me"
+DEFAULT_REPO = "kngmincorp-stack/Line-Print-Receiver"
+FALLBACK_SAVE_DIRNAME = "received"  # 保存先が完全未設定の場合の最終フォールバック
+
+
+def _app_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _read_version() -> str:
+    """VERSIONファイルを読み込む（PyInstaller _internal/ とapp_dir両方を確認）"""
+    candidates = []
+    if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
+        candidates.append(os.path.join(sys._MEIPASS, VERSION_FILE))
+    candidates.append(os.path.join(_app_dir(), VERSION_FILE))
+    for path in candidates:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                ver = f.read().strip()
+                if ver:
+                    return ver
+        except Exception:
+            continue
+    return "0.0.0"
+
+
+def _safe_filename(name: str) -> str:
+    """ファイル名に使えない文字を除去"""
+    return "".join(c if c not in r'\/:*?"<>|' else "_" for c in name)
+
+
+# ---------------------------------------------------------------------------
+# Webhook HTTP Handler
+# ---------------------------------------------------------------------------
+class WebhookHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.path != "/callback":
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        content_length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(content_length)
+        signature = self.headers.get("X-Line-Signature", "")
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"status":"ok"}')
+
+        threading.Thread(
+            target=self.server.app._handle_webhook,
+            args=(body, signature), daemon=True
+        ).start()
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write("LINE Print Receiver - Webhook Active".encode())
+
+    def log_message(self, format, *args):
+        pass
+
+
+# ---------------------------------------------------------------------------
+# アカウント追加/編集ダイアログ
+# ---------------------------------------------------------------------------
+class AccountDialog(tk.Toplevel):
+    """登録アカウントの追加/編集ダイアログ。
+
+    追加時は受信履歴（known_senders）から選択して userId を確定する
+    （userId 手打ち不要のUX）。編集時は userId 固定。
+    """
+
+    def __init__(self, parent, known_senders, registered_ids, account=None):
+        super().__init__(parent)
+        self.title("アカウント編集" if account else "アカウント追加（受信履歴から選択）")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        self.result = None
+        self._is_edit = account is not None
+        self._history_rows = []  # [(user_id, display_name, last_received)]
+
+        acc = account or {}
+        self.var_user_id = tk.StringVar(value=acc.get("user_id", ""))
+        self.var_display_name = tk.StringVar(value=acc.get("display_name", ""))
+        # config.json 手編集で copies が非数値でもダイアログが開けるよう安全にパース
+        self.var_copies = tk.IntVar(
+            value=min(99, routing.normalize_copies(acc.get("copies", 1))))
+        self.var_save_folder = tk.StringVar(value=acc.get("save_folder", ""))
+        self._reply_initial = acc.get("reply_message", "")
+
+        if not self._is_edit:
+            for uid, info in (known_senders or {}).items():
+                if uid in registered_ids:
+                    continue
+                info = info if isinstance(info, dict) else {}
+                self._history_rows.append((
+                    uid,
+                    info.get("display_name", uid[:8]),
+                    info.get("last_received", ""),
+                ))
+            # 新しい受信が上
+            self._history_rows.sort(key=lambda r: r[2], reverse=True)
+
+        self._build_ui()
+        self._center()
+
+    def _build_ui(self):
+        pad = {"padx": 8, "pady": 3}
+
+        if not self._is_edit:
+            frm_hist = ttk.LabelFrame(self, text="受信履歴（未登録のアカウント）")
+            frm_hist.pack(fill="both", expand=True, padx=10, pady=(10, 4))
+
+            cols = ("name", "last", "uid")
+            self.tree_hist = ttk.Treeview(frm_hist, columns=cols, show="headings", height=6)
+            self.tree_hist.heading("name", text="表示名")
+            self.tree_hist.heading("last", text="最終受信")
+            self.tree_hist.heading("uid", text="userId")
+            self.tree_hist.column("name", width=150)
+            self.tree_hist.column("last", width=130)
+            self.tree_hist.column("uid", width=220)
+            sb = ttk.Scrollbar(frm_hist, orient="vertical", command=self.tree_hist.yview)
+            self.tree_hist.configure(yscrollcommand=sb.set)
+            self.tree_hist.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
+            sb.pack(side="right", fill="y", pady=6)
+
+            for uid, name, last in self._history_rows:
+                self.tree_hist.insert("", "end", values=(name, last, uid))
+
+            self.tree_hist.bind("<<TreeviewSelect>>", self._on_history_select)
+
+            if not self._history_rows:
+                ttk.Label(self, text="※ 受信履歴がありません。先に相手から画像/メッセージを受信してください。",
+                          foreground="#c62828").pack(padx=12, anchor="w")
+
+        frm = ttk.LabelFrame(self, text="アカウント設定")
+        frm.pack(fill="x", padx=10, pady=4)
+
+        ttk.Label(frm, text="userId:").grid(row=0, column=0, sticky="e", **pad)
+        ent_uid = ttk.Entry(frm, textvariable=self.var_user_id, width=44, state="readonly")
+        ent_uid.grid(row=0, column=1, columnspan=2, sticky="ew", **pad)
+
+        ttk.Label(frm, text="表示名:").grid(row=1, column=0, sticky="e", **pad)
+        ttk.Entry(frm, textvariable=self.var_display_name, width=44).grid(
+            row=1, column=1, columnspan=2, sticky="ew", **pad)
+
+        ttk.Label(frm, text="印刷部数:").grid(row=2, column=0, sticky="e", **pad)
+        ttk.Spinbox(frm, from_=1, to=99, textvariable=self.var_copies, width=6).grid(
+            row=2, column=1, sticky="w", **pad)
+
+        ttk.Label(frm, text="保存先フォルダ:").grid(row=3, column=0, sticky="e", **pad)
+        ttk.Entry(frm, textvariable=self.var_save_folder, width=36).grid(
+            row=3, column=1, sticky="ew", **pad)
+        ttk.Button(frm, text="参照...", width=8, command=self._browse_folder).grid(
+            row=3, column=2, **pad)
+        ttk.Label(frm, text="※ 空欄 = 全体設定の未登録者用保存先を使用",
+                  foreground="gray").grid(row=4, column=1, columnspan=2, sticky="w", padx=8)
+
+        frm2 = ttk.LabelFrame(self, text="定型文返信メッセージ（空欄 = 返信しない）")
+        frm2.pack(fill="x", padx=10, pady=4)
+        self.txt_reply = tk.Text(frm2, font=("MS UI Gothic", 9), height=3, wrap="word", width=56)
+        self.txt_reply.pack(fill="x", padx=6, pady=6)
+        self.txt_reply.insert("1.0", self._reply_initial or "")
+
+        frm.columnconfigure(1, weight=1)
+
+        bf = ttk.Frame(self)
+        bf.pack(pady=(6, 10))
+        ttk.Button(bf, text="OK", width=10, command=self._on_ok).pack(side="left", padx=8)
+        ttk.Button(bf, text="キャンセル", width=10, command=self.destroy).pack(side="left", padx=8)
+
+    def _on_history_select(self, _event=None):
+        sel = self.tree_hist.selection()
+        if not sel:
+            return
+        name, _last, uid = self.tree_hist.item(sel[0], "values")
+        self.var_user_id.set(uid)
+        if not self.var_display_name.get().strip():
+            self.var_display_name.set(name)
+
+    def _browse_folder(self):
+        d = filedialog.askdirectory(parent=self, title="保存先フォルダを選択")
+        if d:
+            self.var_save_folder.set(d)
+
+    def _on_ok(self):
+        uid = self.var_user_id.get().strip()
+        if not uid:
+            messagebox.showwarning("入力エラー", "受信履歴からアカウントを選択してください。", parent=self)
+            return
+        name = self.var_display_name.get().strip() or uid[:8]
+        try:
+            copies = max(1, int(self.var_copies.get()))
+        except Exception:
+            copies = 1
+        self.result = {
+            "user_id": uid,
+            "display_name": name,
+            "copies": copies,
+            "save_folder": self.var_save_folder.get().strip(),
+            "reply_message": self.txt_reply.get("1.0", "end-1c"),
+        }
+        self.destroy()
+
+    def _center(self):
+        self.update_idletasks()
+        w = max(self.winfo_reqwidth(), 560)
+        h = self.winfo_reqheight()
+        x = self.master.winfo_rootx() + (self.master.winfo_width() - w) // 2
+        y = self.master.winfo_rooty() + (self.master.winfo_height() - h) // 2
+        self.geometry(f"{w}x{h}+{max(x, 0)}+{max(y, 0)}")
+
+
+# ---------------------------------------------------------------------------
+# メインアプリケーション
+# ---------------------------------------------------------------------------
+class LinePrintReceiver:
+    def __init__(self):
+        self.root = tk.Tk()
+        self.root.title("LINE Print Receiver")
+        self.root.geometry("680x760")
+        self.root.resizable(False, False)
+
+        style = ttk.Style()
+        try:
+            style.theme_use("winnative")
+        except Exception:
+            pass
+        default_font = ("MS UI Gothic", 9)
+        style.configure(".", font=default_font)
+        style.configure("TLabelframe.Label", font=("MS UI Gothic", 9, "bold"))
+
+        self.app_dir = _app_dir()
+        self.config_path = os.path.join(self.app_dir, CONFIG_FILE)
+        self._config_lock = threading.Lock()
+
+        self.server = None
+        self.server_thread = None
+        self._ngrok_tunnel = None
+
+        # データ
+        self.accounts: list = []          # 登録アカウント（dictのリスト）
+        self.known_senders: dict = {}     # 受信履歴 userId -> {display_name, last_received}
+
+        # 更新
+        self._version = _read_version()
+        self._latest_version = None
+        self._latest_zip_url = None
+
+        # tkinter vars
+        self.var_secret = tk.StringVar()
+        self.var_token = tk.StringVar()
+        self.var_port = tk.IntVar(value=8080)
+        self.var_ngrok_token = tk.StringVar()
+        self.var_server_status = tk.StringVar(value="停止中")
+        self.var_status = tk.StringVar(value="サーバー停止中")
+
+        # 全体設定
+        self.var_default_folder = tk.StringVar()
+        self.var_default_copies = tk.IntVar(value=1)
+        self.var_yakushimaru = tk.StringVar()
+        self.var_printer = tk.StringVar()
+        self.var_print_enabled = tk.BooleanVar(value=True)
+        self._default_reply_text = ""
+
+        self.var_repo = tk.StringVar(value=DEFAULT_REPO)
+
+        self._load_config()
+        self._build_ui()
+
+    # -----------------------------------------------------------------------
+    # UI構築
+    # -----------------------------------------------------------------------
+    def _build_ui(self):
+        notebook = ttk.Notebook(self.root)
+        notebook.pack(fill="both", expand=True, padx=6, pady=(6, 0))
+
+        self._build_tab_line(notebook)
+        self._build_tab_accounts(notebook)
+        self._build_tab_general(notebook)
+        self._build_tab_log(notebook)
+        self._build_bottom_bar()
+
+    # --- タブ1: LINE API設定 ---
+    def _build_tab_line(self, nb):
+        tab = ttk.Frame(nb)
+        nb.add(tab, text=" LINE API設定 ")
+
+        frm = ttk.LabelFrame(tab, text="Messaging API")
+        frm.pack(fill="x", padx=8, pady=(8, 4))
+
+        ttk.Label(frm, text="Channel Secret:").grid(row=0, column=0, sticky="w", padx=6, pady=3)
+        self.ent_secret = ttk.Entry(frm, textvariable=self.var_secret, width=50, show="*")
+        self.ent_secret.grid(row=0, column=1, padx=6, pady=3, sticky="ew")
+
+        ttk.Label(frm, text="Channel Access Token:").grid(row=1, column=0, sticky="w", padx=6, pady=3)
+        self.ent_token = ttk.Entry(frm, textvariable=self.var_token, width=50, show="*")
+        self.ent_token.grid(row=1, column=1, padx=6, pady=3, sticky="ew")
+
+        self.var_show_keys = tk.BooleanVar(value=False)
+        ttk.Checkbutton(frm, text="表示", variable=self.var_show_keys,
+                        command=self._toggle_show_keys).grid(row=0, column=2, rowspan=2, padx=6)
+        frm.columnconfigure(1, weight=1)
+
+        frm_ngrok = ttk.LabelFrame(tab, text="ngrok (自動トンネル)")
+        frm_ngrok.pack(fill="x", padx=8, pady=4)
+
+        ttk.Label(frm_ngrok, text="Auth Token:").grid(row=0, column=0, sticky="w", padx=6, pady=3)
+        self.ent_ngrok_token = ttk.Entry(frm_ngrok, textvariable=self.var_ngrok_token, width=50, show="*")
+        self.ent_ngrok_token.grid(row=0, column=1, padx=6, pady=3, sticky="ew")
+        frm_ngrok.columnconfigure(1, weight=1)
+
+        ngrok_note = "pyngrok 未検出" if not HAS_NGROK else "ngrok.com で無料アカウント作成 → Auth Token をコピー"
+        self.var_ngrok_status = tk.StringVar(value=ngrok_note)
+        ttk.Label(frm_ngrok, textvariable=self.var_ngrok_status,
+                  foreground="gray").grid(row=1, column=0, columnspan=2, sticky="w", padx=6, pady=(0, 3))
+
+        frm2 = ttk.LabelFrame(tab, text="Webhookサーバー")
+        frm2.pack(fill="x", padx=8, pady=4)
+
+        ttk.Label(frm2, text="ポート番号:").grid(row=0, column=0, sticky="w", padx=6, pady=3)
+        ttk.Spinbox(frm2, from_=1024, to=65535, textvariable=self.var_port, width=8).grid(
+            row=0, column=1, sticky="w", padx=6, pady=3)
+
+        ttk.Label(frm2, text="Webhook URL:").grid(row=1, column=0, sticky="w", padx=6, pady=3)
+        self.var_webhook_url = tk.StringVar()
+        self._update_webhook_url()
+        ttk.Entry(frm2, textvariable=self.var_webhook_url, state="readonly", width=45).grid(
+            row=1, column=1, columnspan=2, padx=6, pady=3, sticky="ew")
+        self.var_port.trace_add("write", lambda *_: self._update_webhook_url())
+
+        ttk.Label(frm2, text="状態:").grid(row=2, column=0, sticky="w", padx=6, pady=3)
+        ttk.Label(frm2, textvariable=self.var_server_status).grid(row=2, column=1, sticky="w", padx=6, pady=3)
+
+        btn_frame = ttk.Frame(frm2)
+        btn_frame.grid(row=2, column=2, padx=6, pady=3, sticky="e")
+        self.btn_server_start = ttk.Button(btn_frame, text="起動", width=8, command=self._start_server)
+        self.btn_server_start.pack(side="left", padx=2)
+        self.btn_server_stop = ttk.Button(btn_frame, text="停止", width=8,
+                                          command=self._stop_server, state="disabled")
+        self.btn_server_stop.pack(side="left", padx=2)
+        frm2.columnconfigure(1, weight=1)
+
+        frm3 = ttk.LabelFrame(tab, text="使い方")
+        frm3.pack(fill="both", expand=True, padx=8, pady=4)
+
+        guide = (
+            "1. LINE Developers (developers.line.biz) でMessaging APIチャネル作成\n"
+            "2. 「チャネル基本設定」→ Channel Secret をコピー\n"
+            "3. 「Messaging API設定」→ Channel Access Token を発行・コピー\n"
+            "4. ngrok.com で無料アカウント作成 → Auth Token をコピー\n"
+            "5. 上の各フィールドに貼り付け\n"
+            "6. LINE Developers「Messaging API設定」→「Webhookの利用」をON\n"
+            "7. 「全体設定」タブで保存先フォルダ・プリンターを設定\n"
+            "8. サーバーを起動 → 自動でngrokトンネル開通 & Webhook URL設定\n"
+            "9. 画像受信 → 保存 → カラー印刷 → 薬師丸用フォルダへコピー → 自動返信"
+        )
+        ttk.Label(frm3, text=guide, justify="left", wraplength=620).pack(padx=8, pady=6, anchor="nw")
+
+    # --- タブ2: アカウント設定 ---
+    def _build_tab_accounts(self, nb):
+        tab = ttk.Frame(nb)
+        nb.add(tab, text=" アカウント設定 ")
+
+        btn_frame = ttk.Frame(tab)
+        btn_frame.pack(fill="x", padx=8, pady=(8, 2))
+        ttk.Button(btn_frame, text="追加（受信履歴から）...", command=self._add_account).pack(side="left", padx=(0, 4))
+        ttk.Button(btn_frame, text="編集...", command=self._edit_account).pack(side="left", padx=4)
+        ttk.Button(btn_frame, text="削除", command=self._delete_account).pack(side="left", padx=4)
+
+        tree_frame = ttk.Frame(tab)
+        tree_frame.pack(fill="both", expand=True, padx=8, pady=(2, 4))
+
+        cols = ("name", "copies", "folder", "reply")
+        self.tree_accounts = ttk.Treeview(tree_frame, columns=cols, show="headings", height=12)
+        self.tree_accounts.heading("name", text="表示名")
+        self.tree_accounts.heading("copies", text="部数")
+        self.tree_accounts.heading("folder", text="保存先")
+        self.tree_accounts.heading("reply", text="返信文")
+        self.tree_accounts.column("name", width=130, minwidth=80)
+        self.tree_accounts.column("copies", width=44, minwidth=40, anchor="center", stretch=False)
+        self.tree_accounts.column("folder", width=300, minwidth=150)
+        self.tree_accounts.column("reply", width=60, minwidth=50, anchor="center", stretch=False)
+
+        sb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree_accounts.yview)
+        self.tree_accounts.configure(yscrollcommand=sb.set)
+        self.tree_accounts.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        self.tree_accounts.bind("<Double-1>", lambda e: self._edit_account())
+
+        ttk.Label(tab, text="※ 未登録アカウントからの受信は「全体設定」タブのデフォルト設定で処理されます。\n"
+                            "※ 「追加」を押すと受信履歴（過去に画像を送ってきた相手）から選択できます。",
+                  foreground="gray", justify="left").pack(padx=10, pady=(0, 8), anchor="w")
+
+        self._refresh_accounts_tree()
+
+    # --- タブ3: 全体設定 ---
+    def _build_tab_general(self, nb):
+        tab = ttk.Frame(nb)
+        nb.add(tab, text=" 全体設定 ")
+
+        frm = ttk.LabelFrame(tab, text="未登録アカウント（デフォルト）")
+        frm.pack(fill="x", padx=8, pady=(8, 4))
+
+        ttk.Label(frm, text="保存先フォルダ:").grid(row=0, column=0, sticky="e", padx=6, pady=3)
+        ttk.Entry(frm, textvariable=self.var_default_folder, width=44).grid(
+            row=0, column=1, sticky="ew", padx=6, pady=3)
+        ttk.Button(frm, text="参照...", width=8,
+                   command=lambda: self._browse_into(self.var_default_folder)).grid(row=0, column=2, padx=6)
+
+        ttk.Label(frm, text="印刷部数:").grid(row=1, column=0, sticky="e", padx=6, pady=3)
+        ttk.Spinbox(frm, from_=1, to=99, textvariable=self.var_default_copies, width=6).grid(
+            row=1, column=1, sticky="w", padx=6, pady=3)
+
+        ttk.Label(frm, text="返信文:").grid(row=2, column=0, sticky="ne", padx=6, pady=3)
+        self.txt_default_reply = tk.Text(frm, font=("MS UI Gothic", 9), height=3, wrap="word")
+        self.txt_default_reply.grid(row=2, column=1, columnspan=2, sticky="ew", padx=6, pady=3)
+        self.txt_default_reply.insert("1.0", self._default_reply_text or "")
+        ttk.Label(frm, text="※ 空欄 = 返信しない", foreground="gray").grid(
+            row=3, column=1, sticky="w", padx=6, pady=(0, 4))
+        frm.columnconfigure(1, weight=1)
+
+        frm2 = ttk.LabelFrame(tab, text="薬師丸用フォルダ（賢太入力用）")
+        frm2.pack(fill="x", padx=8, pady=4)
+        ttk.Label(frm2, text="参照先:").grid(row=0, column=0, sticky="e", padx=6, pady=3)
+        ttk.Entry(frm2, textvariable=self.var_yakushimaru, width=44).grid(
+            row=0, column=1, sticky="ew", padx=6, pady=3)
+        ttk.Button(frm2, text="参照...", width=8,
+                   command=lambda: self._browse_into(self.var_yakushimaru)).grid(row=0, column=2, padx=6)
+        ttk.Label(frm2, text="※ 印刷工程の後にこのフォルダへ画像をコピーします。空欄 = コピーしない",
+                  foreground="gray").grid(row=1, column=1, columnspan=2, sticky="w", padx=6, pady=(0, 4))
+        frm2.columnconfigure(1, weight=1)
+
+        frm3 = ttk.LabelFrame(tab, text="印刷")
+        frm3.pack(fill="x", padx=8, pady=4)
+
+        ttk.Checkbutton(frm3, text="受信した画像を自動印刷する（カラー）",
+                        variable=self.var_print_enabled).grid(
+            row=0, column=0, columnspan=3, sticky="w", padx=6, pady=3)
+
+        ttk.Label(frm3, text="プリンター:").grid(row=1, column=0, sticky="e", padx=6, pady=3)
+        self.combo_printer = ttk.Combobox(frm3, textvariable=self.var_printer, state="readonly", width=42)
+        self.combo_printer.grid(row=1, column=1, sticky="ew", padx=6, pady=3)
+        ttk.Button(frm3, text="再読込", width=8, command=self._reload_printers).grid(row=1, column=2, padx=6)
+        ttk.Label(frm3, text="※ 未選択 = OSの通常使うプリンター", foreground="gray").grid(
+            row=2, column=1, sticky="w", padx=6, pady=(0, 4))
+        frm3.columnconfigure(1, weight=1)
+        self._reload_printers(initial=True)
+
+        ttk.Button(tab, text="設定を保存", command=self._save_settings_clicked).pack(
+            padx=8, pady=8, anchor="e")
+
+    # --- タブ4: ログ ---
+    def _build_tab_log(self, nb):
+        tab = ttk.Frame(nb)
+        nb.add(tab, text=" ログ ")
+
+        self.log_text = scrolledtext.ScrolledText(
+            tab, font=("MS Gothic", 9), state="disabled", wrap="word")
+        self.log_text.pack(fill="both", expand=True, padx=6, pady=6)
+
+    def _build_bottom_bar(self):
+        # -- 更新セクション --
+        f_update = ttk.LabelFrame(self.root, text="更新")
+        f_update.pack(fill="x", padx=6, pady=(2, 0))
+
+        row1 = ttk.Frame(f_update)
+        row1.pack(fill="x", padx=8, pady=(4, 2))
+        ttk.Label(row1, text="GitHubリポジトリ:").pack(side="left")
+        self._repo_entry = ttk.Entry(row1, textvariable=self.var_repo, width=30)
+        self._repo_entry.pack(side="left", padx=(4, 0), fill="x", expand=True)
+        self._repo_entry.bind("<FocusOut>", lambda e: self._save_config())
+
+        row2 = ttk.Frame(f_update)
+        row2.pack(fill="x", padx=8, pady=(2, 4))
+        self._ver_label = ttk.Label(row2, text=f"現在: v{self._version}")
+        self._ver_label.pack(side="left")
+        self._btn_check_update = ttk.Button(row2, text="更新確認", command=self._check_update)
+        self._btn_check_update.pack(side="left", padx=(12, 4))
+        self._update_info_var = tk.StringVar()
+        ttk.Label(row2, textvariable=self._update_info_var).pack(side="left", padx=4)
+        self._btn_apply_update = ttk.Button(row2, text="更新適用", command=self._apply_update, state="disabled")
+        self._btn_apply_update.pack(side="left", padx=4)
+
+        # -- ステータスバー --
+        bar = ttk.Frame(self.root)
+        bar.pack(fill="x", padx=6, pady=4)
+
+        ttk.Label(bar, textvariable=self.var_status).pack(side="left", padx=4)
+        ttk.Label(bar, text="対応: 画像メッセージのみ", foreground="gray").pack(side="right")
+
+    # -----------------------------------------------------------------------
+    # UI操作
+    # -----------------------------------------------------------------------
+    def _toggle_show_keys(self):
+        show = "" if self.var_show_keys.get() else "*"
+        self.ent_secret.configure(show=show)
+        self.ent_token.configure(show=show)
+        self.ent_ngrok_token.configure(show=show)
+
+    def _update_webhook_url(self):
+        try:
+            port = self.var_port.get()
+        except Exception:
+            port = 8080
+        self.var_webhook_url.set(f"http://localhost:{port}/callback")
+
+    def _browse_into(self, var: tk.StringVar):
+        d = filedialog.askdirectory(title="フォルダを選択")
+        if d:
+            var.set(d)
+
+    def _reload_printers(self, initial=False):
+        printers = printing.list_printers()
+        current = self.var_printer.get()
+        self.combo_printer["values"] = [""] + printers
+        if current and current not in printers:
+            if not initial:
+                self._log(f"注意: 保存されていたプリンター '{current}' が見つかりません。")
+        if not initial:
+            self._log(f"プリンター一覧を再読込しました（{len(printers)}台）")
+
+    def _save_settings_clicked(self):
+        self._save_config()
+        self._log("設定を保存しました。")
+
+    # --- アカウント CRUD ---
+    def _refresh_accounts_tree(self):
+        for item in self.tree_accounts.get_children():
+            self.tree_accounts.delete(item)
+        for acc in self.accounts:
+            reply = (acc.get("reply_message") or "").strip()
+            self.tree_accounts.insert("", "end", values=(
+                acc.get("display_name", ""),
+                acc.get("copies", 1),
+                acc.get("save_folder", "") or "（全体設定）",
+                "あり" if reply else "なし",
+            ))
+
+    def _selected_account_index(self):
+        sel = self.tree_accounts.selection()
+        if not sel:
+            return None
+        return list(self.tree_accounts.get_children()).index(sel[0])
+
+    def _add_account(self):
+        registered = {a.get("user_id", "") for a in self.accounts}
+        dlg = AccountDialog(self.root, dict(self.known_senders), registered)
+        self.root.wait_window(dlg)
+        if dlg.result:
+            if dlg.result["user_id"] in registered:
+                messagebox.showwarning("重複", "このuserIdは既に登録されています。")
+                return
+            self.accounts.append(dlg.result)
+            self._refresh_accounts_tree()
+            self._save_config()
+            self._log(f"アカウント登録: {dlg.result['display_name']}")
+
+    def _edit_account(self):
+        idx = self._selected_account_index()
+        if idx is None:
+            messagebox.showinfo("選択", "編集するアカウントを選択してください。")
+            return
+        dlg = AccountDialog(self.root, {}, set(), account=self.accounts[idx])
+        self.root.wait_window(dlg)
+        if dlg.result:
+            self.accounts[idx] = dlg.result
+            self._refresh_accounts_tree()
+            self._save_config()
+            self._log(f"アカウント更新: {dlg.result['display_name']}")
+
+    def _delete_account(self):
+        idx = self._selected_account_index()
+        if idx is None:
+            messagebox.showinfo("選択", "削除するアカウントを選択してください。")
+            return
+        acc = self.accounts[idx]
+        if not messagebox.askyesno("確認", f"[{acc.get('display_name', '')}] を削除しますか？\n"
+                                           "（以後は未登録アカウントとして処理されます）"):
+            return
+        del self.accounts[idx]
+        self._refresh_accounts_tree()
+        self._save_config()
+        self._log(f"アカウント削除: {acc.get('display_name', '')}")
+
+    # -----------------------------------------------------------------------
+    # ログ
+    # -----------------------------------------------------------------------
+    def _log(self, msg: str):
+        ts = datetime.now().strftime("%H:%M:%S")
+        line = f"[{ts}] {msg}\n"
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", line)
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def _log_safe(self, msg: str):
+        self.root.after(0, self._log, msg)
+
+    # -----------------------------------------------------------------------
+    # 設定 保存/読込
+    # -----------------------------------------------------------------------
+    def _load_config(self):
+        if not os.path.isfile(self.config_path):
+            return
+        try:
+            with open(self.config_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            self.var_secret.set(cfg.get("channel_secret", ""))
+            self.var_token.set(cfg.get("channel_access_token", ""))
+            self.var_port.set(cfg.get("port", 8080))
+            self.var_ngrok_token.set(cfg.get("ngrok_auth_token", ""))
+            self.accounts = [a for a in cfg.get("accounts", []) if isinstance(a, dict)]
+            self.var_default_folder.set(cfg.get("default_save_folder", ""))
+            try:
+                self.var_default_copies.set(max(1, int(cfg.get("default_copies", 1))))
+            except Exception:
+                self.var_default_copies.set(1)
+            self._default_reply_text = cfg.get("default_reply_message", "")
+            self.var_yakushimaru.set(cfg.get("yakushimaru_folder", ""))
+            self.var_printer.set(cfg.get("printer_name", ""))
+            self.var_print_enabled.set(bool(cfg.get("print_enabled", True)))
+            ks = cfg.get("known_senders", {})
+            self.known_senders = ks if isinstance(ks, dict) else {}
+            self.var_repo.set(cfg.get("github_repo", DEFAULT_REPO) or DEFAULT_REPO)
+        except Exception:
+            pass
+
+    def _collect_config(self) -> dict:
+        try:
+            default_copies = max(1, int(self.var_default_copies.get()))
+        except Exception:
+            default_copies = 1
+        try:
+            port = int(self.var_port.get())
+        except Exception:
+            port = 8080
+        return {
+            "channel_secret": self.var_secret.get(),
+            "channel_access_token": self.var_token.get(),
+            "port": port,
+            "ngrok_auth_token": self.var_ngrok_token.get(),
+            "accounts": list(self.accounts),
+            "default_save_folder": self.var_default_folder.get(),
+            "default_copies": default_copies,
+            "default_reply_message": self.txt_default_reply.get("1.0", "end-1c")
+                if hasattr(self, "txt_default_reply") else self._default_reply_text,
+            "yakushimaru_folder": self.var_yakushimaru.get(),
+            "printer_name": self.var_printer.get(),
+            "print_enabled": self.var_print_enabled.get(),
+            "known_senders": dict(self.known_senders),
+            "github_repo": self.var_repo.get(),
+        }
+
+    def _save_config(self):
+        cfg = self._collect_config()
+        with self._config_lock:
+            try:
+                with open(self.config_path, "w", encoding="utf-8") as f:
+                    json.dump(cfg, f, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
+
+    # -----------------------------------------------------------------------
+    # Webhookサーバー
+    # -----------------------------------------------------------------------
+    def _start_server(self):
+        secret = self.var_secret.get().strip()
+        token = self.var_token.get().strip()
+        if not secret or not token:
+            messagebox.showwarning("警告", "Channel Secret と Channel Access Token を入力してください。")
+            return
+
+        ngrok_token = self.var_ngrok_token.get().strip()
+        if not ngrok_token:
+            messagebox.showwarning("警告", "ngrok Auth Token を入力してください。\n"
+                                          "ngrok.com で無料アカウント作成後に取得できます。")
+            return
+        if not HAS_NGROK:
+            messagebox.showerror("エラー", "pyngrok が見つかりません。")
+            return
+
+        if not self.var_default_folder.get().strip():
+            # 保存先未設定でも起動は許可（最終フォールバックあり）。ただし警告。
+            if not messagebox.askyesno(
+                    "確認",
+                    "未登録者用の保存先フォルダが未設定です。\n"
+                    f"この場合、画像はアプリフォルダ内の '{FALLBACK_SAVE_DIRNAME}' に保存されます。\n"
+                    "このまま起動しますか？"):
+                return
+
+        self._save_config()
+        port = self.var_port.get()
+
+        try:
+            self.server = ThreadingHTTPServer(("0.0.0.0", port), WebhookHandler)
+            self.server.app = self
+        except OSError as e:
+            messagebox.showerror("エラー", f"ポート {port} が使用中です。\n{e}")
+            return
+
+        self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.server_thread.start()
+
+        self.btn_server_start.configure(state="disabled")
+        self.btn_server_stop.configure(state="normal")
+        self.var_server_status.set(f"起動中 (port {port})")
+        self.var_status.set(f"サーバー起動中 - port {port}")
+        self._log(f"Webhookサーバー起動 (port {port})")
+
+        if self.var_print_enabled.get():
+            pname = self.var_printer.get().strip() or "(OSデフォルト)"
+            self._log(f"自動印刷: ON / プリンター: {pname}")
+        else:
+            self._log("自動印刷: OFF（保存・薬師丸コピー・返信のみ実施）")
+
+        # ngrokトンネル開始
+        self._start_ngrok(port, token)
+
+    def _start_ngrok(self, port: int, line_token: str):
+        """ngrokトンネルを開始し、LINE Webhook URLを自動設定"""
+        ngrok_token = self.var_ngrok_token.get().strip()
+        try:
+            conf.get_default().auth_token = ngrok_token
+            self._ngrok_tunnel = ngrok.connect(port, "http")
+            public_url = self._ngrok_tunnel.public_url
+            if public_url.startswith("http://"):
+                public_url = public_url.replace("http://", "https://", 1)
+            webhook_url = f"{public_url}/callback"
+            self.var_webhook_url.set(webhook_url)
+            self._log(f"ngrokトンネル開通: {public_url}")
+            self.var_ngrok_status.set("トンネル開通中")
+
+            # LINE Webhook URL を自動更新
+            self._set_line_webhook_url(line_token, webhook_url)
+        except Exception as e:
+            self._log(f"ngrokエラー: {e}")
+            self.var_ngrok_status.set(f"エラー: {e}")
+
+    def _set_line_webhook_url(self, token: str, webhook_url: str):
+        """LINE Messaging API の Webhook URL を自動設定"""
+        url = f"{LINE_API_BASE}/v2/bot/channel/webhook/endpoint"
+        payload = json.dumps({"endpoint": webhook_url}).encode()
+        req = urllib.request.Request(url, data=payload, method="PUT", headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        })
+        try:
+            with urllib.request.urlopen(req, context=_ssl_ctx) as resp:
+                pass
+            self._log(f"LINE Webhook URL 自動設定完了: {webhook_url}")
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="replace")
+            self._log(f"LINE Webhook URL設定エラー ({e.code}): {body}")
+        except Exception as e:
+            self._log(f"LINE Webhook URL設定エラー: {e}")
+
+    def _stop_ngrok(self):
+        """ngrokトンネルを停止"""
+        if self._ngrok_tunnel:
+            try:
+                ngrok.disconnect(self._ngrok_tunnel.public_url)
+            except Exception:
+                pass
+            self._ngrok_tunnel = None
+        if HAS_NGROK:
+            try:
+                ngrok.kill()
+            except Exception:
+                pass
+        self.var_ngrok_status.set("停止中")
+
+    def _stop_server(self):
+        self._stop_ngrok()
+
+        if self.server:
+            self.server.shutdown()
+            self.server = None
+            self.server_thread = None
+
+        self.btn_server_start.configure(state="normal")
+        self.btn_server_stop.configure(state="disabled")
+        self.var_server_status.set("停止中")
+        self.var_status.set("サーバー停止中")
+        self._update_webhook_url()
+        self._log("Webhookサーバー停止")
+        self._save_config()
+
+    # -----------------------------------------------------------------------
+    # LINE Webhook処理
+    # -----------------------------------------------------------------------
+    def _handle_webhook(self, body: bytes, signature: str):
+        secret = self.var_secret.get().strip()
+        if not secret:
+            self._log_safe("Channel Secretが未設定です。")
+            return
+
+        expected = base64.b64encode(
+            hmac.new(secret.encode(), body, hashlib.sha256).digest()
+        ).decode()
+
+        if not hmac.compare_digest(signature, expected):
+            self._log_safe("署名検証失敗 - 不正なリクエスト")
+            return
+
+        try:
+            data = json.loads(body)
+        except json.JSONDecodeError:
+            self._log_safe("JSON解析エラー")
+            return
+
+        events = data.get("events", [])
+        if not events:
+            self._log_safe("Webhook検証リクエスト受信 (正常)")
+            return
+
+        for event in events:
+            ok, reason = routing.classify_event(event)
+            if not ok:
+                # 画像以外は保存・印刷・返信を一切発火させない。
+                # ただし text 等の message イベントは受信履歴への記録のみ行う
+                # （登録ダイアログの「画像/メッセージを受信してください」UXと整合）。
+                if routing.should_record_sender(event):
+                    try:
+                        _, uid, _ = routing.extract_event_fields(event)
+                        name = self._get_display_name(uid)
+                        self._record_sender(uid, name)
+                    except Exception as e:
+                        self._log_safe(f"受信履歴記録エラー: {e}")
+                if isinstance(event, dict) and event.get("type") == "message":
+                    self._log_safe(f"スキップ: {reason}")
+                continue
+            try:
+                self._process_image_event(event)
+            except Exception as e:
+                # 個別イベントの想定外エラーでもサーバー全体は落とさない
+                self._log_safe(f"処理エラー: {e}")
+
+    def _process_image_event(self, event: dict):
+        """1画像の処理フロー:
+        保存先決定 → 保存 → カラー印刷（部数）→
+        （印刷成功/失敗に関わらず）薬師丸用フォルダへコピー（設定時のみ）→
+        定型文返信（設定時のみ）。
+        印刷失敗・返信失敗は個別にログし、他工程を止めない。
+        """
+        msg_id, user_id, reply_token = routing.extract_event_fields(event)
+
+        # --- 表示名取得（失敗時は userId 先頭8文字） ---
+        display_name = self._get_display_name(user_id)
+        if not display_name:
+            display_name = user_id[:8] if user_id else "不明"
+
+        # --- 受信履歴に自動記録 ---
+        self._record_sender(user_id, display_name)
+
+        # --- 振り分け決定（純粋関数） ---
+        decision = routing.resolve_routing(
+            user_id,
+            list(self.accounts),
+            default_save_folder=self.var_default_folder.get(),
+            default_copies=self._get_default_copies(),
+            default_reply_message=self._get_default_reply(),
+        )
+        plan = routing.plan_pipeline(
+            decision,
+            print_enabled=self.var_print_enabled.get(),
+            printer_name=self.var_printer.get(),
+            yakushimaru_folder=self.var_yakushimaru.get(),
+        )
+
+        who = decision.account_name or display_name
+        kind = "登録" if decision.is_registered else "未登録"
+        self._log_safe(f"画像受信: {who} [{kind}] (msg: {msg_id})")
+
+        # --- ダウンロード ---
+        image_data, ext = self._download_image(msg_id)
+        if image_data is None:
+            return
+
+        # --- 保存 ---
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"LINE_{_safe_filename(display_name)}_{ts}_{msg_id[:8]}{ext}"
+        folder = plan.save_folder or os.path.join(self.app_dir, FALLBACK_SAVE_DIRNAME)
+        saved_path = self._save_image(folder, filename, image_data)
+        if saved_path is None:
+            # 保存に完全失敗（ディスク障害等）→ 印刷・薬師丸・返信は行わない
+            # （届いた事実だけ返信すると「保存済み」と誤解させるため）
+            self._log_safe("保存失敗のため後続工程（印刷・薬師丸・返信）を中止")
+            return
+
+        # --- カラー印刷（部数指定）---
+        if plan.do_print:
+            try:
+                printing.print_image_color(saved_path, plan.printer_name, plan.copies)
+                self._log_safe(f"印刷完了: {filename} × {plan.copies}部（カラー）")
+            except printing.PrintError as e:
+                self._log_safe(f"印刷失敗（後続工程は継続）: {e}")
+            except Exception as e:
+                self._log_safe(f"印刷失敗（後続工程は継続）: {e}")
+
+        # --- 薬師丸用フォルダへコピー（印刷成否に関わらず、印刷工程の後）---
+        if plan.do_yakushimaru:
+            try:
+                os.makedirs(plan.yakushimaru_folder, exist_ok=True)
+                shutil.copy2(saved_path, os.path.join(plan.yakushimaru_folder, filename))
+                self._log_safe(f"薬師丸用フォルダへコピー完了: {filename}")
+            except Exception as e:
+                self._log_safe(f"薬師丸用フォルダへのコピー失敗（後続工程は継続）: {e}")
+
+        # --- 定型文返信（設定時のみ）---
+        if plan.reply_message and reply_token:
+            self._send_reply(reply_token, plan.reply_message)
+
+    def _get_default_copies(self) -> int:
+        try:
+            return max(1, int(self.var_default_copies.get()))
+        except Exception:
+            return 1
+
+    def _get_default_reply(self) -> str:
+        try:
+            return self.txt_default_reply.get("1.0", "end-1c")
+        except Exception:
+            return self._default_reply_text or ""
+
+    def _record_sender(self, user_id: str, display_name: str):
+        """受信履歴（known_senders）へ自動記録し config へ保存。"""
+        if not user_id:
+            return
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.known_senders = routing.update_known_senders(
+            self.known_senders, user_id, display_name, ts)
+        self._save_config()
+
+    def _get_display_name(self, user_id: str) -> str:
+        """LINE Profile API で表示名を取得。失敗時は ""。"""
+        token = self.var_token.get().strip()
+        if not token or not user_id:
+            return ""
+
+        url = f"{LINE_API_BASE}/v2/bot/profile/{user_id}"
+        req = urllib.request.Request(url, headers={
+            "Authorization": f"Bearer {token}"
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=15, context=_ssl_ctx) as resp:
+                data = json.loads(resp.read())
+                return data.get("displayName", "") or ""
+        except Exception:
+            return ""
+
+    def _download_image(self, message_id: str):
+        """Content API から画像をダウンロード。(bytes, ext) / 失敗時 (None, None)。"""
+        token = self.var_token.get().strip()
+        if not token:
+            self._log_safe("Channel Access Tokenが未設定です。")
+            return None, None
+
+        url = f"{LINE_DATA_API_BASE}/v2/bot/message/{message_id}/content"
+        req = urllib.request.Request(url, headers={
+            "Authorization": f"Bearer {token}"
+        })
+
+        try:
+            with urllib.request.urlopen(req, timeout=60, context=_ssl_ctx) as resp:
+                image_data = resp.read()
+                content_type = resp.headers.get("Content-Type", "image/jpeg")
+        except Exception as e:
+            self._log_safe(f"画像DLエラー: {e}")
+            return None, None
+
+        ext = ".jpg"
+        if "png" in content_type:
+            ext = ".png"
+        elif "gif" in content_type:
+            ext = ".gif"
+        elif "webp" in content_type:
+            ext = ".webp"
+        return image_data, ext
+
+    def _save_image(self, folder: str, filename: str, data: bytes):
+        """画像を保存し、保存先フルパスを返す。失敗時 None。"""
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except Exception as e:
+            self._log_safe(f"フォルダ作成失敗 ({folder}): {e}")
+            return None
+
+        path = os.path.join(folder, filename)
+        try:
+            with open(path, "wb") as f:
+                f.write(data)
+            self._log_safe(f"保存完了: {path}")
+            return path
+        except Exception as e:
+            self._log_safe(f"保存エラー ({folder}): {e}")
+            return None
+
+    def _send_reply(self, reply_token: str, reply_text: str):
+        token = self.var_token.get().strip()
+        if not token or not reply_text or not reply_text.strip():
+            return
+
+        url = f"{LINE_API_BASE}/v2/bot/message/reply"
+        payload = json.dumps({
+            "replyToken": reply_token,
+            "messages": [{"type": "text", "text": reply_text}]
+        }).encode()
+
+        req = urllib.request.Request(url, data=payload, headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json"
+        })
+
+        try:
+            with urllib.request.urlopen(req, timeout=15, context=_ssl_ctx) as resp:
+                pass
+            self._log_safe("返信送信完了")
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="replace")
+            self._log_safe(f"返信エラー ({e.code}): {body}")
+        except Exception as e:
+            self._log_safe(f"返信エラー: {e}")
+
+    # -----------------------------------------------------------------------
+    # 更新システム（GitHub Releases パッチ自動更新）
+    # -----------------------------------------------------------------------
+    def _auto_check_update(self):
+        """起動時の自動更新チェック"""
+        repo = self.var_repo.get().strip()
+        if not repo:
+            return
+        self._log("起動時の更新チェック中...")
+        self._update_info_var.set("確認中...")
+        self._btn_check_update.config(state="disabled")
+        threading.Thread(target=self._check_update_worker, args=(repo, True), daemon=True).start()
+
+    def _check_update(self):
+        """手動の更新確認"""
+        repo = self.var_repo.get().strip()
+        if not repo:
+            messagebox.showwarning("エラー", "GitHubリポジトリを設定してください。\n例: User/Repo")
+            return
+        self._save_config()
+        self._btn_check_update.config(state="disabled")
+        self._update_info_var.set("確認中...")
+        threading.Thread(target=self._check_update_worker, args=(repo, False), daemon=True).start()
+
+    def _check_update_worker(self, repo: str, auto: bool = False):
+        try:
+            url = f"https://api.github.com/repos/{repo}/releases/latest"
+            req = urllib.request.Request(url, headers={"Accept": "application/vnd.github.v3+json"})
+            with urllib.request.urlopen(req, timeout=15, context=_ssl_ctx) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+
+            tag = data.get("tag_name", "")
+            remote_ver = tag.lstrip("v")
+
+            zip_url = None
+            for asset in data.get("assets", []):
+                if asset["name"].endswith(".zip"):
+                    zip_url = asset["browser_download_url"]
+                    break
+
+            self.root.after(0, self._on_update_checked, remote_ver, zip_url, auto)
+        except Exception as e:
+            self.root.after(0, self._on_update_error, str(e), auto)
+
+    def _on_update_checked(self, remote_ver: str, zip_url, auto: bool = False):
+        self._btn_check_update.config(state="normal")
+
+        if self._compare_versions(remote_ver, self._version) > 0:
+            self._latest_version = remote_ver
+            self._latest_zip_url = zip_url
+            if zip_url:
+                self._update_info_var.set(f"最新: v{remote_ver}")
+                self._btn_apply_update.config(state="normal")
+                if auto:
+                    self._apply_update()
+            else:
+                self._update_info_var.set(f"v{remote_ver} あり（ZIPなし）")
+        else:
+            self._update_info_var.set("最新版です")
+            self._btn_apply_update.config(state="disabled")
+            if auto:
+                self._log("最新版です。更新は不要です。")
+
+    def _on_update_error(self, err: str, auto: bool = False):
+        self._btn_check_update.config(state="normal")
+        self._update_info_var.set("エラー")
+        self._log(f"更新確認エラー: {err}")
+
+    @staticmethod
+    def _compare_versions(a: str, b: str) -> int:
+        def parts(v):
+            try:
+                return [int(x) for x in v.split(".")]
+            except ValueError:
+                return [0]
+        pa, pb = parts(a), parts(b)
+        for x, y in zip(pa, pb):
+            if x != y:
+                return x - y
+        return len(pa) - len(pb)
+
+    def _apply_update(self):
+        if not self._latest_zip_url:
+            return
+        if not messagebox.askyesno("更新確認", f"v{self._latest_version} に更新しますか？\nアプリが再起動されます。"):
+            return
+        self._btn_apply_update.config(state="disabled")
+        self._update_info_var.set("ダウンロード中...")
+        threading.Thread(target=self._apply_update_worker, daemon=True).start()
+
+    def _apply_update_worker(self):
+        try:
+            tmp_dir = tempfile.mkdtemp(prefix="lineprint_update_")
+            zip_path = os.path.join(tmp_dir, "update.zip")
+
+            with urllib.request.urlopen(self._latest_zip_url, context=_ssl_ctx) as resp:
+                with open(zip_path, "wb") as f:
+                    f.write(resp.read())
+
+            extract_dir = os.path.join(tmp_dir, "extracted")
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                zf.extractall(extract_dir)
+
+            items = os.listdir(extract_dir)
+            if len(items) == 1 and os.path.isdir(os.path.join(extract_dir, items[0])):
+                source_dir = os.path.join(extract_dir, items[0])
+            else:
+                source_dir = extract_dir
+
+            # ユーザー設定ファイルを上書き防止（config.json / tokens類は更新時保護）
+            for preserve in ("config.json", "tokens.json"):
+                p = os.path.join(source_dir, preserve)
+                if os.path.isfile(p):
+                    os.remove(p)
+
+            app_dir = self.app_dir
+            updater_path = os.path.join(app_dir, "updater.bat")
+
+            exe_path = sys.executable if getattr(sys, 'frozen', False) else ""
+
+            bat_content = f'''@echo off
+chcp 65001 > nul
+echo Updating LINE Print Receiver...
+timeout /t 3 /nobreak > nul
+xcopy /s /y /q "{source_dir}\\*" "{app_dir}\\"
+rmdir /s /q "{tmp_dir}"
+'''
+            if exe_path:
+                bat_content += f'start "" "{exe_path}"\n'
+            bat_content += 'del "%~f0"\n'
+
+            with open(updater_path, "w", encoding="utf-8") as f:
+                f.write(bat_content)
+
+            self.root.after(0, self._launch_updater, updater_path)
+        except Exception as e:
+            self.root.after(0, self._on_update_error, str(e), False)
+
+    def _launch_updater(self, updater_path: str):
+        subprocess.Popen(
+            ["cmd", "/c", updater_path],
+            creationflags=subprocess.CREATE_NEW_CONSOLE,
+        )
+        self._on_close()
+
+    # -----------------------------------------------------------------------
+    # メインループ
+    # -----------------------------------------------------------------------
+    def run(self):
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.after(1000, self._auto_check_update)
+        self.root.mainloop()
+
+    def _on_close(self):
+        self._stop_server()
+        self._save_config()
+        self.root.destroy()
+
+
+def main():
+    app = LinePrintReceiver()
+    app.run()
+
+
+if __name__ == "__main__":
+    main()

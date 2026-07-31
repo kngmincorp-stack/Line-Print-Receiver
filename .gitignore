@@ -1,0 +1,10 @@
+config.json
+tokens.json
+dist/
+build/
+__pycache__/
+*.pyc
+*.spec
+.pytest_cache/
+updater.bat
+received/
