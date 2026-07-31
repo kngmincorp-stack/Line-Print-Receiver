@@ -8,3 +8,6 @@ __pycache__/
 .pytest_cache/
 updater.bat
 received/
+processed_ids.json
+relay/node_modules/
+relay/.wrangler/

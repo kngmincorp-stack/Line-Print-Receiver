@@ -14,7 +14,7 @@ a = Analysis(
     binaries=[],
     datas=[('VERSION', '.')],
     hiddenimports=[
-        'routing', 'printing',
+        'routing', 'printing', 'relay_client',
         'pyngrok', 'pyngrok.ngrok', 'pyngrok.conf', 'pyngrok.installer',
         'win32print', 'win32ui', 'win32con', 'win32gui',
         'PIL', 'PIL.Image', 'PIL.ImageWin',

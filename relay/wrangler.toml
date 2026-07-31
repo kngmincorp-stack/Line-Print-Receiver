@@ -1,0 +1,10 @@
+name = "line-print-relay"
+main = "src/index.js"
+compatibility_date = "2026-07-01"
+
+# 秘密はここに書かない: LINE_CHANNEL_SECRET は `wrangler secret put LINE_CHANNEL_SECRET` で投入
+# （リポジトリ/リリースzipはpublicのため、コードや設定への秘密埋め込みは禁止）
+
+[[kv_namespaces]]
+binding = "EVENTS"
+id = "3a1d3c7c708e42afad678c743ea59c19"

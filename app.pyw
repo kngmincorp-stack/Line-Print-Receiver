@@ -33,6 +33,7 @@ from tkinter import ttk, filedialog, scrolledtext, messagebox
 
 import routing
 import printing
+import relay_client
 
 try:
     from pyngrok import ngrok, conf
@@ -42,10 +43,14 @@ except ImportError:
 
 # ---------------------------------------------------------------------------
 CONFIG_FILE = "config.json"
+PROCESSED_FILE = "processed_ids.json"  # 二重印刷防止用の処理済みmessageId永続化
 VERSION_FILE = "VERSION"
 LINE_API_BASE = "https://api.line.me"
 LINE_DATA_API_BASE = "https://api-data.line.me"
 DEFAULT_REPO = "kngmincorp-stack/Line-Print-Receiver"
+# 中継サーバー（Cloudflare Worker）。config.json の relay_url で上書き可
+DEFAULT_RELAY_URL = "https://line-print-relay.omotenashi-ph.workers.dev"
+POLL_INTERVAL_SEC = 3
 FALLBACK_SAVE_DIRNAME = "received"  # 保存先が完全未設定の場合の最終フォールバック
 
 
@@ -293,6 +298,14 @@ class LinePrintReceiver:
         self.server_thread = None
         self._ngrok_tunnel = None
 
+        # 中継（ポーリング）方式
+        self._poll_stop = None            # threading.Event（稼働中のみ）
+        self._poll_thread = None
+        self._relay_fail_counts = {}      # KVキー -> 連続処理失敗回数
+        self._relay_url = DEFAULT_RELAY_URL
+        self._processed_lock = threading.Lock()
+        self._processed_ids = self._load_processed_ids()
+
         # データ
         self.accounts: list = []          # 登録アカウント（dictのリスト）
         self.known_senders: dict = {}     # 受信履歴 userId -> {display_name, last_received}
@@ -307,6 +320,7 @@ class LinePrintReceiver:
         self.var_token = tk.StringVar()
         self.var_port = tk.IntVar(value=8080)
         self.var_ngrok_token = tk.StringVar()
+        self.var_receive_mode = tk.StringVar(value="relay")  # "relay" | "ngrok"
         self.var_server_status = tk.StringVar(value="停止中")
         self.var_status = tk.StringVar(value="サーバー停止中")
 
@@ -355,7 +369,16 @@ class LinePrintReceiver:
                         command=self._toggle_show_keys).grid(row=0, column=2, rowspan=2, padx=6)
         frm.columnconfigure(1, weight=1)
 
-        frm_ngrok = ttk.LabelFrame(tab, text="ngrok (自動トンネル)")
+        frm_mode = ttk.LabelFrame(tab, text="受信方式")
+        frm_mode.pack(fill="x", padx=8, pady=4)
+        ttk.Radiobutton(frm_mode, text="中継サーバー方式（推奨・ngrok不要）",
+                        variable=self.var_receive_mode, value="relay",
+                        command=self._on_receive_mode_changed).pack(side="left", padx=(8, 12), pady=4)
+        ttk.Radiobutton(frm_mode, text="ngrok方式（従来）",
+                        variable=self.var_receive_mode, value="ngrok",
+                        command=self._on_receive_mode_changed).pack(side="left", padx=8, pady=4)
+
+        frm_ngrok = ttk.LabelFrame(tab, text="ngrok (ngrok方式のみ)")
         frm_ngrok.pack(fill="x", padx=8, pady=4)
 
         ttk.Label(frm_ngrok, text="Auth Token:").grid(row=0, column=0, sticky="w", padx=6, pady=3)
@@ -367,6 +390,7 @@ class LinePrintReceiver:
         self.var_ngrok_status = tk.StringVar(value=ngrok_note)
         ttk.Label(frm_ngrok, textvariable=self.var_ngrok_status,
                   foreground="gray").grid(row=1, column=0, columnspan=2, sticky="w", padx=6, pady=(0, 3))
+        self._on_receive_mode_changed()
 
         frm2 = ttk.LabelFrame(tab, text="Webhookサーバー")
         frm2.pack(fill="x", padx=8, pady=4)
@@ -399,14 +423,13 @@ class LinePrintReceiver:
 
         guide = (
             "1. LINE Developers (developers.line.biz) でMessaging APIチャネル作成\n"
-            "2. 「チャネル基本設定」→ Channel Secret をコピー\n"
-            "3. 「Messaging API設定」→ Channel Access Token を発行・コピー\n"
-            "4. ngrok.com で無料アカウント作成 → Auth Token をコピー\n"
-            "5. 上の各フィールドに貼り付け\n"
-            "6. LINE Developers「Messaging API設定」→「Webhookの利用」をON\n"
-            "7. 「全体設定」タブで保存先フォルダ・プリンターを設定\n"
-            "8. サーバーを起動 → 自動でngrokトンネル開通 & Webhook URL設定\n"
-            "9. 画像受信 → 保存 → カラー印刷 → 薬師丸用フォルダへコピー → 自動返信"
+            "2. 「チャネル基本設定」→ Channel Secret をコピー → 上に貼り付け\n"
+            "3. 「Messaging API設定」→ Channel Access Token を発行・コピー → 上に貼り付け\n"
+            "4. LINE Developers「Messaging API設定」→「Webhookの利用」をON\n"
+            "5. 「全体設定」タブで保存先フォルダ・プリンターを設定\n"
+            "6. 「起動」→ Webhook URLは自動設定されます（中継サーバー方式はngrok不要）\n"
+            "7. 画像受信 → 保存 → カラー印刷 → 薬師丸用フォルダへコピー → 自動返信\n"
+            "※ ngrok方式を使う場合のみ ngrok.com の Auth Token が必要です"
         )
         ttk.Label(frm3, text=guide, justify="left", wraplength=620).pack(padx=8, pady=6, anchor="nw")
 
@@ -525,6 +548,11 @@ class LinePrintReceiver:
     # -----------------------------------------------------------------------
     # UI操作
     # -----------------------------------------------------------------------
+    def _on_receive_mode_changed(self):
+        """受信方式切替: ngrok Auth Token 欄は ngrok 方式選択時のみ有効化"""
+        is_ngrok = self.var_receive_mode.get() == "ngrok"
+        self.ent_ngrok_token.configure(state="normal" if is_ngrok else "disabled")
+
     def _toggle_show_keys(self):
         show = "" if self.var_show_keys.get() else "*"
         self.ent_secret.configure(show=show)
@@ -643,6 +671,9 @@ class LinePrintReceiver:
             self.var_token.set(cfg.get("channel_access_token", ""))
             self.var_port.set(cfg.get("port", 8080))
             self.var_ngrok_token.set(cfg.get("ngrok_auth_token", ""))
+            mode = cfg.get("receive_mode", "relay")
+            self.var_receive_mode.set(mode if mode in ("relay", "ngrok") else "relay")
+            self._relay_url = (cfg.get("relay_url") or "").strip() or DEFAULT_RELAY_URL
             self.accounts = [a for a in cfg.get("accounts", []) if isinstance(a, dict)]
             self.var_default_folder.set(cfg.get("default_save_folder", ""))
             try:
@@ -674,6 +705,8 @@ class LinePrintReceiver:
             "channel_access_token": self.var_token.get(),
             "port": port,
             "ngrok_auth_token": self.var_ngrok_token.get(),
+            "receive_mode": self.var_receive_mode.get(),
+            "relay_url": self._relay_url,
             "accounts": list(self.accounts),
             "default_save_folder": self.var_default_folder.get(),
             "default_copies": default_copies,
@@ -696,6 +729,35 @@ class LinePrintReceiver:
                 pass
 
     # -----------------------------------------------------------------------
+    # 処理済み messageId（二重印刷防止・永続化）
+    # -----------------------------------------------------------------------
+    def _load_processed_ids(self) -> list:
+        path = os.path.join(self.app_dir, PROCESSED_FILE)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return [x for x in data if isinstance(x, str)]
+        except Exception:
+            pass
+        return []
+
+    def _mark_processed(self, message_id: str):
+        with self._processed_lock:
+            self._processed_ids = relay_client.add_processed(
+                self._processed_ids, message_id)
+            try:
+                path = os.path.join(self.app_dir, PROCESSED_FILE)
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(self._processed_ids, f, ensure_ascii=False)
+            except Exception:
+                pass  # 永続化失敗してもメモリ上のdedupは機能する
+
+    def _is_processed(self, message_id: str) -> bool:
+        with self._processed_lock:
+            return relay_client.is_processed(self._processed_ids, message_id)
+
+    # -----------------------------------------------------------------------
     # Webhookサーバー
     # -----------------------------------------------------------------------
     def _start_server(self):
@@ -705,14 +767,17 @@ class LinePrintReceiver:
             messagebox.showwarning("警告", "Channel Secret と Channel Access Token を入力してください。")
             return
 
-        ngrok_token = self.var_ngrok_token.get().strip()
-        if not ngrok_token:
-            messagebox.showwarning("警告", "ngrok Auth Token を入力してください。\n"
-                                          "ngrok.com で無料アカウント作成後に取得できます。")
-            return
-        if not HAS_NGROK:
-            messagebox.showerror("エラー", "pyngrok が見つかりません。")
-            return
+        mode = self.var_receive_mode.get()
+
+        if mode == "ngrok":
+            ngrok_token = self.var_ngrok_token.get().strip()
+            if not ngrok_token:
+                messagebox.showwarning("警告", "ngrok Auth Token を入力してください。\n"
+                                              "ngrok.com で無料アカウント作成後に取得できます。")
+                return
+            if not HAS_NGROK:
+                messagebox.showerror("エラー", "pyngrok が見つかりません。")
+                return
 
         if not self.var_default_folder.get().strip():
             # 保存先未設定でも起動は許可（最終フォールバックあり）。ただし警告。
@@ -724,6 +789,39 @@ class LinePrintReceiver:
                 return
 
         self._save_config()
+
+        if self.var_print_enabled.get():
+            pname = self.var_printer.get().strip() or "(OSデフォルト)"
+            print_note = f"自動印刷: ON / プリンター: {pname}"
+        else:
+            print_note = "自動印刷: OFF（保存・薬師丸コピー・返信のみ実施）"
+
+        if mode == "relay":
+            # ---- 中継サーバー方式: ローカルサーバー・ngrok不要 ----
+            relay_url = self._relay_url.rstrip("/")
+            webhook_url = relay_url + "/webhook"
+            self.var_webhook_url.set(webhook_url)
+
+            self.btn_server_start.configure(state="disabled")
+            self.btn_server_stop.configure(state="normal")
+            self.var_server_status.set("起動中（中継サーバー方式）")
+            self.var_status.set("受信中 - 中継サーバー方式")
+            self._log("中継サーバー方式で受信開始（3秒間隔で確認）")
+            self._log(print_note)
+
+            # LINE Webhook URL を中継サーバーへ自動設定
+            self._set_line_webhook_url(token, webhook_url)
+
+            # ポーリング開始
+            self._relay_fail_counts = {}
+            self._poll_stop = threading.Event()
+            self._poll_thread = threading.Thread(
+                target=self._poll_worker,
+                args=(relay_url, secret, self._poll_stop), daemon=True)
+            self._poll_thread.start()
+            return
+
+        # ---- ngrok方式（従来） ----
         port = self.var_port.get()
 
         try:
@@ -741,12 +839,7 @@ class LinePrintReceiver:
         self.var_server_status.set(f"起動中 (port {port})")
         self.var_status.set(f"サーバー起動中 - port {port}")
         self._log(f"Webhookサーバー起動 (port {port})")
-
-        if self.var_print_enabled.get():
-            pname = self.var_printer.get().strip() or "(OSデフォルト)"
-            self._log(f"自動印刷: ON / プリンター: {pname}")
-        else:
-            self._log("自動印刷: OFF（保存・薬師丸コピー・返信のみ実施）")
+        self._log(print_note)
 
         # ngrokトンネル開始
         self._start_ngrok(port, token)
@@ -805,6 +898,12 @@ class LinePrintReceiver:
         self.var_ngrok_status.set("停止中")
 
     def _stop_server(self):
+        # 中継ポーリング停止
+        if self._poll_stop is not None:
+            self._poll_stop.set()
+            self._poll_stop = None
+            self._poll_thread = None
+
         self._stop_ngrok()
 
         if self.server:
@@ -819,6 +918,65 @@ class LinePrintReceiver:
         self._update_webhook_url()
         self._log("Webhookサーバー停止")
         self._save_config()
+
+    # -----------------------------------------------------------------------
+    # 中継サーバー ポーリング
+    # -----------------------------------------------------------------------
+    def _poll_worker(self, relay_url: str, secret: str, stop_event: threading.Event):
+        """3秒間隔で中継サーバーをポーリング → 各イベントを処理 → 処理完了後にACK。
+
+        連続エラーは初回 + 20回毎のみログ（Cloud Printer の 10060 対策と同様の抑制）。
+        """
+        err_streak = 0
+        while not stop_event.is_set():
+            try:
+                data = relay_client.poll_events(
+                    relay_url, secret, timeout=10, ssl_ctx=_ssl_ctx)
+                if err_streak >= 1:
+                    self._log_safe("中継サーバーへの接続が回復しました。")
+                err_streak = 0
+
+                events = relay_client.parse_poll_response(data)
+                if events:
+                    results = []
+                    for key, event in events:
+                        if stop_event.is_set():
+                            break
+                        try:
+                            status = self._dispatch_event(event)
+                        except Exception as e:
+                            self._log_safe(f"処理エラー: {e}")
+                            status = "retry"
+                        results.append((key, status))
+
+                    ack_keys, self._relay_fail_counts = relay_client.select_ack_keys(
+                        results, self._relay_fail_counts)
+                    given_up = [k for k, s in results
+                                if s == "retry" and k in ack_keys]
+                    for k in given_up:
+                        self._log_safe(f"イベントの処理を{relay_client.MAX_FAILS}回失敗したため諦めます: {k}")
+                    if ack_keys:
+                        try:
+                            relay_client.ack_events(
+                                relay_url, secret, ack_keys,
+                                timeout=10, ssl_ctx=_ssl_ctx)
+                        except Exception as e:
+                            # ACK失敗 → 次回再取得されるが処理済みdedupで二重印刷はしない
+                            self._log_safe(f"処理済み通知(ACK)に失敗（次回再試行）: {e}")
+            except relay_client.RelayAuthError:
+                err_streak += 1
+                if err_streak == 1 or err_streak % 20 == 0:
+                    self._log_safe("中継サーバーの認証に失敗しました。Channel Secret が正しいか確認してください。")
+            except relay_client.RelayUnavailableError:
+                err_streak += 1
+                if err_streak == 1 or err_streak % 20 == 0:
+                    self._log_safe("中継サーバーの初期設定が未完了です（管理者へ連絡してください）。")
+            except Exception as e:
+                err_streak += 1
+                if err_streak == 1 or err_streak % 20 == 0:
+                    self._log_safe(f"中継サーバー接続エラー（{err_streak}回目）: {e}")
+            stop_event.wait(POLL_INTERVAL_SEC)
+        self._log_safe("中継ポーリングを停止しました。")
 
     # -----------------------------------------------------------------------
     # LINE Webhook処理
@@ -849,33 +1007,58 @@ class LinePrintReceiver:
             return
 
         for event in events:
-            ok, reason = routing.classify_event(event)
-            if not ok:
-                # 画像以外は保存・印刷・返信を一切発火させない。
-                # ただし text 等の message イベントは受信履歴への記録のみ行う
-                # （登録ダイアログの「画像/メッセージを受信してください」UXと整合）。
-                if routing.should_record_sender(event):
-                    try:
-                        _, uid, _ = routing.extract_event_fields(event)
-                        name = self._get_display_name(uid)
-                        self._record_sender(uid, name)
-                    except Exception as e:
-                        self._log_safe(f"受信履歴記録エラー: {e}")
-                if isinstance(event, dict) and event.get("type") == "message":
-                    self._log_safe(f"スキップ: {reason}")
-                continue
             try:
-                self._process_image_event(event)
+                self._dispatch_event(event)
             except Exception as e:
                 # 個別イベントの想定外エラーでもサーバー全体は落とさない
                 self._log_safe(f"処理エラー: {e}")
 
-    def _process_image_event(self, event: dict):
+    def _dispatch_event(self, event) -> str:
+        """1イベントを処理する（Webhook直受け・中継ポーリング共通）。
+
+        Returns:
+            "done" : 画像パイプライン完了（印刷/返信の個別失敗は含む）
+            "skip" : 処理対象外（非画像・処理済みdedup等）
+            "retry": 一時失敗（画像DL/保存失敗）→ 中継モードではACKせず再試行
+        """
+        ok, reason = routing.classify_event(event)
+        if not ok:
+            # 画像以外は保存・印刷・返信を一切発火させない。
+            # ただし text 等の message イベントは受信履歴への記録のみ行う
+            # （登録ダイアログの「画像/メッセージを受信してください」UXと整合）。
+            if routing.should_record_sender(event):
+                try:
+                    _, uid, _ = routing.extract_event_fields(event)
+                    name = self._get_display_name(uid)
+                    self._record_sender(uid, name)
+                except Exception as e:
+                    self._log_safe(f"受信履歴記録エラー: {e}")
+            if isinstance(event, dict) and event.get("type") == "message":
+                self._log_safe(f"スキップ: {reason}")
+            return "skip"
+
+        msg_id, _, _ = routing.extract_event_fields(event)
+        if self._is_processed(msg_id):
+            # at-least-once 配送での再配達・ACK失敗後の再取得 → 二重印刷防止
+            self._log_safe(f"処理済みのためスキップ (msg: {msg_id})")
+            return "skip"
+
+        completed = self._process_image_event(event)
+        if not completed:
+            return "retry"
+        self._mark_processed(msg_id)
+        return "done"
+
+    def _process_image_event(self, event: dict) -> bool:
         """1画像の処理フロー:
         保存先決定 → 保存 → カラー印刷（部数）→
         （印刷成功/失敗に関わらず）薬師丸用フォルダへコピー（設定時のみ）→
         定型文返信（設定時のみ）。
         印刷失敗・返信失敗は個別にログし、他工程を止めない。
+
+        Returns:
+            True  = パイプライン完了（印刷/返信の個別失敗は完了扱い）
+            False = 一時失敗（画像DL失敗・保存失敗）→ 中継モードで再試行対象
         """
         msg_id, user_id, reply_token = routing.extract_event_fields(event)
 
@@ -909,7 +1092,7 @@ class LinePrintReceiver:
         # --- ダウンロード ---
         image_data, ext = self._download_image(msg_id)
         if image_data is None:
-            return
+            return False
 
         # --- 保存 ---
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -920,7 +1103,7 @@ class LinePrintReceiver:
             # 保存に完全失敗（ディスク障害等）→ 印刷・薬師丸・返信は行わない
             # （届いた事実だけ返信すると「保存済み」と誤解させるため）
             self._log_safe("保存失敗のため後続工程（印刷・薬師丸・返信）を中止")
-            return
+            return False
 
         # --- カラー印刷（部数指定）---
         if plan.do_print:
@@ -942,8 +1125,12 @@ class LinePrintReceiver:
                 self._log_safe(f"薬師丸用フォルダへのコピー失敗（後続工程は継続）: {e}")
 
         # --- 定型文返信（設定時のみ）---
+        # replyToken は約1分で失効するため、中継経由の遅延・再試行では
+        # 返信だけ失敗することがある（_send_reply がログのみで継続）
         if plan.reply_message and reply_token:
             self._send_reply(reply_token, plan.reply_message)
+
+        return True
 
     def _get_default_copies(self) -> int:
         try:

@@ -15,73 +15,88 @@ LINEで画像を受信すると「保存 → カラー印刷 → 薬師丸用フ
 - テキスト・スタンプ・動画など画像以外の受信では、印刷も返信も一切行いません。
 - 印刷失敗・返信失敗は個別にログへ記録され、他の工程は止まりません。
 
-## 必要環境
+## 受信方式（v1.1.0〜）
 
-- Windows 10/11
-- （ソース実行時）Python 3.10+ と以下のパッケージ:
-  ```
-  pip install pyngrok certifi pywin32 pillow
-  ```
-- EXE版（`dist\LinePrintReceiver\LinePrintReceiver.exe`）は Python 不要
+| 方式 | 追加ソフト | 仕組み |
+|---|---|---|
+| **中継サーバー方式**（推奨・デフォルト） | 不要 | Cloudflare Worker がLINE Webhookを受け、アプリが3秒間隔で取得（at-least-once + 二重印刷防止） |
+| ngrok方式（従来） | ngrok Auth Token | PCに直接トンネルを張って受信 |
 
-## セットアップ手順
+中継サーバーはイベント情報（送信者ID・メッセージID等のJSON）のみを最大24時間保持し、
+**画像本体は一切通過・保存しません**（PCがLINEサーバーから直接ダウンロード）。
 
-### 1. LINE Developers 設定
+## 薬局PC向けセットアップ（中継サーバー方式・ngrok不要）
 
-1. https://developers.line.biz/ にログインし、プロバイダーを作成
-2. 「Messaging API」チャネルを作成
-3. **チャネル基本設定** → `Channel Secret` をコピー
-4. **Messaging API設定** → `Channel Access Token（長期）` を発行してコピー
-5. **Messaging API設定** → 「Webhookの利用」を **ON**
-6. 「応答メッセージ」（自動応答）は **OFF** 推奨（本アプリの定型文返信と二重になるため）
+1. `LinePrintReceiver.zip` を展開し `LinePrintReceiver.exe` を起動
+2. 「LINE API設定」タブに **Channel Secret** と **Channel Access Token** を貼り付け
+3. 「全体設定」タブで保存先フォルダ・プリンターを設定
+4. 「起動」ボタンを押す — 以上で完了（Webhook URLは自動設定されます）
 
-### 2. ngrok 設定
+### LINE Developers 側の準備（初回のみ・管理者作業）
 
-1. https://ngrok.com/ で無料アカウント作成
-2. ダッシュボードから `Authtoken` をコピー
+1. https://developers.line.biz/ でMessaging APIチャネル作成
+2. 「チャネル基本設定」→ Channel Secret を控える
+3. 「Messaging API設定」→ Channel Access Token（長期）を発行
+4. 「Webhookの利用」を **ON**、「応答メッセージ」は OFF 推奨
+5. **中継サーバーへ Channel Secret を投入**（1コマンド・初回のみ）:
+   ```
+   cd /d D:\temp\line-print-relay
+   npx wrangler secret put LINE_CHANNEL_SECRET
+   （プロンプトに Channel Secret を貼り付けて Enter）
+   ```
+   ※ 未投入の間はアプリのログに「中継サーバーの初期設定が未完了です」と表示されます
 
-### 3. アプリ設定
+## ngrok方式（従来・任意）
 
-1. アプリを起動し「**LINE API設定**」タブに Channel Secret / Access Token / ngrok Auth Token を貼り付け
-2. 「**全体設定**」タブで以下を設定
-   - 未登録者用の保存先フォルダ・印刷部数・返信文（空欄=返信しない）
-   - 薬師丸用フォルダ参照先（空欄=コピーしない）
-   - プリンター選択（未選択=OSの通常使うプリンター）・印刷ON/OFF
-3. 「起動」ボタン → ngrokトンネルが自動開通し、LINE側の Webhook URL も自動設定されます
-   （LINE Developers での URL 手入力は不要）
+1. https://ngrok.com/ で無料アカウント作成 → Auth Token をコピー
+2. 「LINE API設定」タブで受信方式「ngrok方式（従来）」を選択し、Auth Token を貼り付け
+3. 「起動」→ ngrokトンネルが自動開通し、Webhook URLも自動設定されます
 
-### 4. アカウント（送信者）毎の振り分け登録
+## アカウント（送信者）毎の振り分け登録
 
-1. まず相手から一度画像（またはメッセージ）を送ってもらう → 「受信履歴」に自動記録されます
-2. 「**アカウント設定**」タブ → 「追加（受信履歴から）...」
-3. 履歴から相手を選択し、部数・保存先・返信文を設定して OK
-   （userId の手入力は不要です）
+1. まず相手から一度画像（またはメッセージ）を送ってもらう → 「受信履歴」に自動記録
+2. 「アカウント設定」タブ → 「追加（受信履歴から）...」
+3. 履歴から相手を選択し、部数・保存先・返信文を設定して OK（userId 手入力不要）
 
 未登録のまま受信した場合は「全体設定」のデフォルト（保存先・部数・返信文）で処理されます。
 
+## 必要環境
+
+- Windows 10/11（EXE版は Python 不要）
+- ソース実行時: Python 3.10+ と `pip install pyngrok certifi pywin32 pillow`
+
 ## 別PCへの配布
 
-1. `build.bat` を実行（または `python build_exe.py`）→ `dist\LinePrintReceiver.zip` が生成されます
+1. `build.bat` を実行（または `python build_exe.py`）→ `dist\LinePrintReceiver.zip`
 2. 配布先PCで zip を展開し `LinePrintReceiver.exe` を起動
-3. 上記セットアップ手順の 3〜4 を配布先PCで実施
-   （`config.json` は EXE と同じフォルダに自動生成されます）
+3. Channel Secret / Access Token を入力して「起動」（中継サーバー方式なら以上で完了）
 
 ## 自動更新（GitHub Releases）
 
-- 起動時に `kngmincorp-stack/Line-Print-Receiver` の最新リリースを自動確認し、
-  新バージョンがあれば ZIP をダウンロードして自己更新します
-- `config.json` / `tokens.json` は更新時に上書きされません（設定保護）
-- 開発側の公開手順: `publish_patch.bat`（VERSION の patch を自動インクリメント →
-  ビルド → `gh release create`）
+- 起動時に最新リリースを自動確認し、新バージョンがあれば自己更新（更新がある時のみダイアログ）
+- `config.json` / `tokens.json` は更新時に上書きされません
+- 公開手順: `publish_patch.bat`（VERSION自動インクリメント → ビルド → リリース）
+
+## 中継サーバー（relay/）の運用
+
+- Worker名 `line-print-relay` / KVネームスペース `EVENTS`（TTL 24h）
+- デプロイ: `relay\deploy.bat`（wranglerが日本語パスでクラッシュするため
+  `D:\temp\line-print-relay` へコピーしてから `npx wrangler deploy` を実行）
+- 認証: `/poll`・`/ack` は `Bearer <channel_secret>`。認証なしで到達できるのは
+  LINE署名必須の `/webhook` のみ。秘密はコード・リポジトリに一切置かない
+  （`wrangler secret put LINE_CHANNEL_SECRET` のみ）
+- 中継URLの変更: `config.json` の `relay_url` で上書き可能
 
 ## 開発者向け
 
 | ファイル | 役割 |
 |---|---|
-| `app.pyw` | メインアプリ（Tkinter GUI + Webhookサーバー + ngrok + 自動更新） |
+| `app.pyw` | メインアプリ（Tkinter GUI + Webhook/ポーリング受信 + 自動更新） |
 | `routing.py` | 振り分けコアロジック（純粋関数。unit test 対象） |
+| `relay_client.py` | 中継サーバークライアント（パース/dedup/ACK選定は純粋関数） |
 | `printing.py` | カラー印刷モジュール（pywin32 / DEVMODE dmColor=DMCOLOR_COLOR / 部数指定） |
-| `tests/test_routing.py` | adversarial シナリオ含む unit test |
+| `relay/` | Cloudflare Worker 中継（src/index.js, wrangler.toml, deploy.bat） |
+| `tests/` | unit test（routing 38件 + relay_client 15件） |
 | `build_exe.py` / `build.bat` | PyInstaller ビルド |
 | `publish_patch.bat` | GitHub Releases へのパッチ公開 |
 
