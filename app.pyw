@@ -270,7 +270,9 @@ class AccountDialog(tk.Toplevel):
 class LinePrintReceiver:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("LINE Print Receiver")
+        # バージョンはウィンドウタイトルに表示（下部バーには出さない）
+        self._version = _read_version()
+        self.root.title(f"LINE Print Receiver v{self._version}")
         self.root.geometry("680x760")
         self.root.resizable(False, False)
 
@@ -295,10 +297,10 @@ class LinePrintReceiver:
         self.accounts: list = []          # 登録アカウント（dictのリスト）
         self.known_senders: dict = {}     # 受信履歴 userId -> {display_name, last_received}
 
-        # 更新
-        self._version = _read_version()
+        # 更新（UIには出さない。内蔵デフォルトリポジトリで無言チェック）
         self._latest_version = None
         self._latest_zip_url = None
+        self._github_repo = DEFAULT_REPO
 
         # tkinter vars
         self.var_secret = tk.StringVar()
@@ -315,8 +317,6 @@ class LinePrintReceiver:
         self.var_printer = tk.StringVar()
         self.var_print_enabled = tk.BooleanVar(value=True)
         self._default_reply_text = ""
-
-        self.var_repo = tk.StringVar(value=DEFAULT_REPO)
 
         self._load_config()
         self._build_ui()
@@ -514,29 +514,8 @@ class LinePrintReceiver:
         self.log_text.pack(fill="both", expand=True, padx=6, pady=6)
 
     def _build_bottom_bar(self):
-        # -- 更新セクション --
-        f_update = ttk.LabelFrame(self.root, text="更新")
-        f_update.pack(fill="x", padx=6, pady=(2, 0))
-
-        row1 = ttk.Frame(f_update)
-        row1.pack(fill="x", padx=8, pady=(4, 2))
-        ttk.Label(row1, text="GitHubリポジトリ:").pack(side="left")
-        self._repo_entry = ttk.Entry(row1, textvariable=self.var_repo, width=30)
-        self._repo_entry.pack(side="left", padx=(4, 0), fill="x", expand=True)
-        self._repo_entry.bind("<FocusOut>", lambda e: self._save_config())
-
-        row2 = ttk.Frame(f_update)
-        row2.pack(fill="x", padx=8, pady=(2, 4))
-        self._ver_label = ttk.Label(row2, text=f"現在: v{self._version}")
-        self._ver_label.pack(side="left")
-        self._btn_check_update = ttk.Button(row2, text="更新確認", command=self._check_update)
-        self._btn_check_update.pack(side="left", padx=(12, 4))
-        self._update_info_var = tk.StringVar()
-        ttk.Label(row2, textvariable=self._update_info_var).pack(side="left", padx=4)
-        self._btn_apply_update = ttk.Button(row2, text="更新適用", command=self._apply_update, state="disabled")
-        self._btn_apply_update.pack(side="left", padx=4)
-
         # -- ステータスバー --
+        # （更新関連のUIは表示しない。自動更新はバックグラウンドで無言動作）
         bar = ttk.Frame(self.root)
         bar.pack(fill="x", padx=6, pady=4)
 
@@ -676,7 +655,8 @@ class LinePrintReceiver:
             self.var_print_enabled.set(bool(cfg.get("print_enabled", True)))
             ks = cfg.get("known_senders", {})
             self.known_senders = ks if isinstance(ks, dict) else {}
-            self.var_repo.set(cfg.get("github_repo", DEFAULT_REPO) or DEFAULT_REPO)
+            # 後方互換で読むが UI には出さない
+            self._github_repo = cfg.get("github_repo", DEFAULT_REPO) or DEFAULT_REPO
         except Exception:
             pass
 
@@ -703,7 +683,7 @@ class LinePrintReceiver:
             "printer_name": self.var_printer.get(),
             "print_enabled": self.var_print_enabled.get(),
             "known_senders": dict(self.known_senders),
-            "github_repo": self.var_repo.get(),
+            "github_repo": self._github_repo,
         }
 
     def _save_config(self):
@@ -1080,25 +1060,10 @@ class LinePrintReceiver:
     # 更新システム（GitHub Releases パッチ自動更新）
     # -----------------------------------------------------------------------
     def _auto_check_update(self):
-        """起動時の自動更新チェック"""
-        repo = self.var_repo.get().strip()
-        if not repo:
-            return
-        self._log("起動時の更新チェック中...")
-        self._update_info_var.set("確認中...")
-        self._btn_check_update.config(state="disabled")
+        """起動時の自動更新チェック（UIには出さず無言で実行。ログのみ）"""
+        repo = (self._github_repo or "").strip() or DEFAULT_REPO
+        self._log("更新確認中...")
         threading.Thread(target=self._check_update_worker, args=(repo, True), daemon=True).start()
-
-    def _check_update(self):
-        """手動の更新確認"""
-        repo = self.var_repo.get().strip()
-        if not repo:
-            messagebox.showwarning("エラー", "GitHubリポジトリを設定してください。\n例: User/Repo")
-            return
-        self._save_config()
-        self._btn_check_update.config(state="disabled")
-        self._update_info_var.set("確認中...")
-        threading.Thread(target=self._check_update_worker, args=(repo, False), daemon=True).start()
 
     def _check_update_worker(self, repo: str, auto: bool = False):
         try:
@@ -1121,27 +1086,19 @@ class LinePrintReceiver:
             self.root.after(0, self._on_update_error, str(e), auto)
 
     def _on_update_checked(self, remote_ver: str, zip_url, auto: bool = False):
-        self._btn_check_update.config(state="normal")
-
         if self._compare_versions(remote_ver, self._version) > 0:
             self._latest_version = remote_ver
             self._latest_zip_url = zip_url
             if zip_url:
-                self._update_info_var.set(f"最新: v{remote_ver}")
-                self._btn_apply_update.config(state="normal")
-                if auto:
-                    self._apply_update()
+                self._log(f"新しいバージョン v{remote_ver} が見つかりました。")
+                # 更新がある時だけダイアログを出す
+                self._apply_update()
             else:
-                self._update_info_var.set(f"v{remote_ver} あり（ZIPなし）")
+                self._log(f"新しいバージョン v{remote_ver} がありますが、更新ファイルが見つかりません。")
         else:
-            self._update_info_var.set("最新版です")
-            self._btn_apply_update.config(state="disabled")
-            if auto:
-                self._log("最新版です。更新は不要です。")
+            self._log("お使いのバージョンは最新です。")
 
     def _on_update_error(self, err: str, auto: bool = False):
-        self._btn_check_update.config(state="normal")
-        self._update_info_var.set("エラー")
         self._log(f"更新確認エラー: {err}")
 
     @staticmethod
@@ -1161,9 +1118,9 @@ class LinePrintReceiver:
         if not self._latest_zip_url:
             return
         if not messagebox.askyesno("更新確認", f"v{self._latest_version} に更新しますか？\nアプリが再起動されます。"):
+            self._log("更新をスキップしました。")
             return
-        self._btn_apply_update.config(state="disabled")
-        self._update_info_var.set("ダウンロード中...")
+        self._log("更新をダウンロード中...")
         threading.Thread(target=self._apply_update_worker, daemon=True).start()
 
     def _apply_update_worker(self):
