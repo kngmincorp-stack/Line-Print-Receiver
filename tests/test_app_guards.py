@@ -232,6 +232,66 @@ class TestFlowOrder(unittest.TestCase):
         self.assertEqual(self._saved_files(), [])
 
 
+class TestReplyCooldownRecording(unittest.TestCase):
+    """CD8（v1.3.1）: 返信の送信成功時のみ last_reply_at を記録する。
+    失敗時に記録すると「返信していないのに10分沈黙する」事故になるため。
+    decide_reply_action は 'reply' 固定に差し替え（実時刻・営業時間に非依存）。"""
+
+    def setUp(self):
+        import tempfile as _tf
+        self.m = _app_module
+        self.tmpdir = _tf.mkdtemp(prefix="lineprint_cdtest_")
+        self.app = self.m.LinePrintReceiver(autostart=True)
+        self.app.app_dir = self.tmpdir            # reply_history.json をtmpへ
+        self.app._save_config = lambda: None
+        self.app._get_display_name = lambda uid: "テスト患者"
+        self.app._record_sender = lambda uid, name: None
+        self.app._mark_processed = lambda mid: None
+        self.app._download_image = lambda mid: (b"fakejpg", ".jpg")
+        self.app.var_default_folder.set(self.tmpdir)
+        self.app.var_print_enabled.set(False)     # 印刷経路は対象外（printing不要）
+        self.app.txt_default_reply.insert("1.0", "ありがとうございます")
+
+        self._orig_decide = self.m.routing.decide_reply_action
+        self.m.routing.decide_reply_action = lambda *a, **k: "reply"
+
+    def tearDown(self):
+        self.m.routing.decide_reply_action = self._orig_decide
+        try:
+            self.app.root.destroy()
+        except Exception:
+            pass
+        import shutil as _sh
+        _sh.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _image_event(self, msg_id):
+        import time as _time
+        return {
+            "type": "message", "replyToken": "RT",
+            "timestamp": int(_time.time() * 1000),
+            "source": {"type": "user", "userId": "Ucooldown"},
+            "message": {"type": "image", "id": msg_id},
+        }
+
+    def test_success_records_last_reply(self):
+        """送信成功 → last_reply_at が記録され、ファイルにも永続化される"""
+        self.app._send_reply = lambda tok, msg: True
+        status = self.app._dispatch_event(self._image_event("CD8OK"))
+        self.assertEqual(status, "done")
+        self.assertIn("Ucooldown", self.app._reply_history)
+        path = os.path.join(self.tmpdir, "reply_history.json")
+        self.assertTrue(os.path.isfile(path))    # 再起動跨ぎ永続（CD4のapp側）
+
+    def test_failure_does_not_record(self):
+        """送信失敗 → last_reply_at を更新しない（CD8）"""
+        self.app._send_reply = lambda tok, msg: False
+        status = self.app._dispatch_event(self._image_event("CD8NG"))
+        self.assertEqual(status, "done")         # 返信失敗でもパイプラインは完了扱い
+        self.assertNotIn("Ucooldown", self.app._reply_history)
+        self.assertFalse(os.path.isfile(
+            os.path.join(self.tmpdir, "reply_history.json")))
+
+
 class TestB2SingletonMutex(unittest.TestCase):
     """B2: 名前付き mutex による多重起動ガード"""
 

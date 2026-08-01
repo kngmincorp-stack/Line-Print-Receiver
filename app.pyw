@@ -45,6 +45,7 @@ except ImportError:
 CONFIG_FILE = "config.json"
 PROCESSED_FILE = "processed_ids.json"  # 二重印刷防止用の処理済みmessageId永続化
 PENDING_FILE = "pending_replies.json"  # 営業時間外の保留返信キュー（永続化）
+REPLY_HISTORY_FILE = "reply_history.json"  # 送信者毎の最終返信時刻（クールダウン用・永続化）
 GLOBAL_PRINTER_LABEL = "（全体設定に従う）"  # アカウント毎プリンターの既定選択肢
 PENDING_FLUSH_INTERVAL_MS = 60 * 1000  # 保留返信のフラッシュ間隔（1分）
 FOLLOWERS_FETCH_CAP = 500              # 友だち一覧の表示名解決の上限（レート配慮）
@@ -562,6 +563,10 @@ class LinePrintReceiver:
         self._pending_replies = self._load_pending_replies()
         self._flush_running = False
 
+        # 返信クールダウン（v1.3.1）: userId -> 最終返信時刻(ISO)
+        self._reply_history_lock = threading.Lock()
+        self._reply_history = self._load_reply_history()
+
         # データ
         self.accounts: list = []          # 登録アカウント（dictのリスト）
         self.known_senders: dict = {}     # 受信履歴 userId -> {display_name, last_received}
@@ -583,6 +588,7 @@ class LinePrintReceiver:
         self.var_printer = tk.StringVar()
         self.var_print_enabled = tk.BooleanVar(value=True)
         self.var_holiday_respond = tk.BooleanVar(value=False)  # 祝日も対応（応答）する
+        self.var_cooldown_min = tk.IntVar(value=routing.REPLY_COOLDOWN_DEFAULT_MIN)
         self._default_reply_text = ""
 
         self._load_config()
@@ -725,19 +731,28 @@ class LinePrintReceiver:
         ttk.Label(frm, text="※ 空欄 = 返信しない", foreground="gray").grid(
             row=3, column=1, sticky="w", padx=6, pady=(0, 4))
 
-        ttk.Separator(frm, orient="horizontal").grid(
-            row=4, column=0, columnspan=3, sticky="ew", padx=6, pady=4)
+        # v1.3.1: 返信クールダウン
+        ttk.Label(frm, text="同じ相手への返信間隔:").grid(row=4, column=0, sticky="e", padx=6, pady=3)
+        row_cd = ttk.Frame(frm)
+        row_cd.grid(row=4, column=1, sticky="w", padx=6, pady=3)
+        ttk.Spinbox(row_cd, from_=0, to=120, textvariable=self.var_cooldown_min,
+                    width=6).pack(side="left")
+        ttk.Label(row_cd, text="分（0 = 毎回返信。複数枚まとめて送る相手への連続返信を防ぎます）",
+                  foreground="gray").pack(side="left", padx=(6, 0))
 
-        ttk.Label(frm, text="プリンター:").grid(row=5, column=0, sticky="e", padx=6, pady=3)
+        ttk.Separator(frm, orient="horizontal").grid(
+            row=5, column=0, columnspan=3, sticky="ew", padx=6, pady=4)
+
+        ttk.Label(frm, text="プリンター:").grid(row=6, column=0, sticky="e", padx=6, pady=3)
         self.combo_printer = ttk.Combobox(frm, textvariable=self.var_printer, state="readonly", width=42)
-        self.combo_printer.grid(row=5, column=1, sticky="ew", padx=6, pady=3)
-        ttk.Button(frm, text="再読込", width=8, command=self._reload_printers).grid(row=5, column=2, padx=6)
+        self.combo_printer.grid(row=6, column=1, sticky="ew", padx=6, pady=3)
+        ttk.Button(frm, text="再読込", width=8, command=self._reload_printers).grid(row=6, column=2, padx=6)
         ttk.Label(frm, text="※ 未選択 = OSの通常使うプリンター", foreground="gray").grid(
-            row=6, column=1, sticky="w", padx=6, pady=(0, 2))
+            row=7, column=1, sticky="w", padx=6, pady=(0, 2))
 
         ttk.Checkbutton(frm, text="受信した画像を自動印刷する（カラー）",
                         variable=self.var_print_enabled).grid(
-            row=7, column=1, columnspan=2, sticky="w", padx=6, pady=(0, 6))
+            row=8, column=1, columnspan=2, sticky="w", padx=6, pady=(0, 6))
         frm.columnconfigure(1, weight=1)
         self._reload_printers(initial=True)
 
@@ -971,6 +986,8 @@ class LinePrintReceiver:
                 cfg.get("business_hours"))
             self.var_holiday_respond.set(
                 routing.coerce_bool(cfg.get("respond_on_holidays"), default=False))
+            self.var_cooldown_min.set(routing.normalize_cooldown_minutes(
+                cfg.get("reply_cooldown_minutes")))
             self.accounts = [a for a in cfg.get("accounts", []) if isinstance(a, dict)]
             self.var_default_folder.set(cfg.get("default_save_folder", ""))
             try:
@@ -1006,6 +1023,7 @@ class LinePrintReceiver:
             "printer_name": self.var_printer.get(),
             "print_enabled": self.var_print_enabled.get(),
             "respond_on_holidays": bool(self.var_holiday_respond.get()),
+            "reply_cooldown_minutes": self._get_cooldown_minutes(),
             "known_senders": dict(self.known_senders),
             "github_repo": self._github_repo,
             "business_hours": self._collect_business_hours(),
@@ -1066,6 +1084,46 @@ class LinePrintReceiver:
     def _is_processed(self, message_id: str) -> bool:
         with self._processed_lock:
             return relay_client.is_processed(self._processed_ids, message_id)
+
+    # -----------------------------------------------------------------------
+    # 返信クールダウン履歴（v1.3.1）
+    # -----------------------------------------------------------------------
+    def _get_cooldown_minutes(self) -> int:
+        try:
+            return routing.normalize_cooldown_minutes(self.var_cooldown_min.get())
+        except Exception:
+            return routing.REPLY_COOLDOWN_DEFAULT_MIN
+
+    def _load_reply_history(self) -> dict:
+        path = os.path.join(self.app_dir, REPLY_HISTORY_FILE)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return {k: v for k, v in data.items()
+                        if isinstance(k, str) and isinstance(v, str)}
+        except Exception:
+            pass
+        return {}
+
+    def _get_last_reply_at(self, user_id: str):
+        with self._reply_history_lock:
+            return self._reply_history.get(user_id)
+
+    def _record_reply_sent(self, user_id: str):
+        """返信（Reply/Push）の送信成功時のみ呼ぶ。失敗時は更新しない（CD8）。"""
+        if not user_id:
+            return
+        with self._reply_history_lock:
+            self._reply_history = routing.update_reply_history(
+                self._reply_history, user_id,
+                datetime.now().isoformat(timespec="seconds"))
+            try:
+                path = os.path.join(self.app_dir, REPLY_HISTORY_FILE)
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(self._reply_history, f, ensure_ascii=False, indent=1)
+            except Exception:
+                pass  # 永続化失敗してもメモリ上のクールダウンは機能する
 
     # -----------------------------------------------------------------------
     # 保留返信キュー（営業時間外の返信繰り延べ / v1.2.0）
@@ -1139,6 +1197,8 @@ class LinePrintReceiver:
             for p in to_send:
                 if self._send_push(token, p.get("user_id", ""), p.get("message", "")):
                     sent += 1
+                    # Push 成功もクールダウン対象（直後の営業時間内受信に連続返信しない → CD7）
+                    self._record_reply_sent(p.get("user_id", ""))
                 else:
                     failed.append(p)  # 次回フラッシュでリトライ
             if sent:
@@ -1488,22 +1548,30 @@ class LinePrintReceiver:
         # none  = 返信文が空（職員アカウント等）→ 返信もキュー投入もしない
         # reply = 営業時間内 + replyToken新鮮 → Reply APIで即時返信（無料）
         # queue = 営業時間外/祝日休業 or token失効 → 保留キュー → 営業時間内にPush送信
+        cooldown_min = self._get_cooldown_minutes()
         action = routing.decide_reply_action(
             plan.reply_message,
             datetime.now(),
             event.get("timestamp") if isinstance(event, dict) else None,
             self.business_hours,
             respond_on_holidays=self.var_holiday_respond.get(),
+            last_reply_at=self._get_last_reply_at(decision.user_id),
+            cooldown_minutes=cooldown_min,
         )
         if action == "reply":
             if reply_token:
-                self._send_reply(reply_token, plan.reply_message)
+                if self._send_reply(reply_token, plan.reply_message):
+                    # 送信成功時のみクールダウン開始（失敗時は次の受信で再送機会 → CD8）
+                    self._record_reply_sent(decision.user_id)
             else:
                 # replyToken 欠落（通常発生しない）→ Push経由で送る
                 self._queue_pending_reply(decision.user_id, plan.reply_message)
         elif action == "queue":
             self._queue_pending_reply(decision.user_id, plan.reply_message)
             self._log_safe("営業時間外（または返信期限切れ）のため、返信は営業時間内にまとめて送信します")
+        elif plan.reply_message is not None:
+            # 返信文はあるのに none = クールダウンによる抑止（v1.3.1）
+            self._log_safe(f"返信スキップ: {cooldown_min}分以内に返信済みの相手です（保存・印刷は実行済み）")
 
         return True
 
@@ -1592,10 +1660,11 @@ class LinePrintReceiver:
             self._log_safe(f"保存エラー ({folder}): {e}")
             return None
 
-    def _send_reply(self, reply_token: str, reply_text: str):
+    def _send_reply(self, reply_token: str, reply_text: str) -> bool:
+        """Reply API 送信。成功 True（呼び出し側がクールダウン履歴を更新）。"""
         token = self.var_token.get().strip()
         if not token or not reply_text or not reply_text.strip():
-            return
+            return False
 
         url = f"{LINE_API_BASE}/v2/bot/message/reply"
         payload = json.dumps({
@@ -1612,11 +1681,14 @@ class LinePrintReceiver:
             with urllib.request.urlopen(req, timeout=15, context=_ssl_ctx) as resp:
                 pass
             self._log_safe("返信送信完了")
+            return True
         except urllib.error.HTTPError as e:
             body = e.read().decode(errors="replace")
             self._log_safe(f"返信エラー ({e.code}): {body}")
+            return False
         except Exception as e:
             self._log_safe(f"返信エラー: {e}")
+            return False
 
     # -----------------------------------------------------------------------
     # 更新システム（GitHub Releases パッチ自動更新）

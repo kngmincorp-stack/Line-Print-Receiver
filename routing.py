@@ -558,14 +558,23 @@ def is_business_open(now_dt: datetime, business_hours,
 def decide_reply_action(reply_message, now_dt: datetime, event_timestamp_ms,
                         business_hours,
                         token_max_age_sec=REPLY_TOKEN_MAX_AGE_SEC,
-                        respond_on_holidays=True, is_holiday_fn=None) -> str:
+                        respond_on_holidays=True, is_holiday_fn=None,
+                        last_reply_at=None, cooldown_minutes=0) -> str:
     """返信の扱いを決定する純粋関数。
 
     Returns:
-        "none"  : 返信しない・キューにも入れない（返信文が空。Push枠を消費しない → C1-C3）
+        "none"  : 返信しない・キューにも入れない
+                  （返信文が空 → C1-C3 / クールダウン中 → CD1, CD7。Push枠を消費しない）
         "reply" : Reply API で即時返信（営業時間内 + replyToken 新鮮。無料・無制限）
         "queue" : pending_replies へ永続キュー（営業時間外、または token 失効 → C4-C6）
                   → 営業時間内の毎分フラッシュで Push API 送信
+
+    クールダウン（v1.3.1）:
+        - last_reply_at（同一相手への最終返信時刻 ISO 文字列）から
+          cooldown_minutes 未満なら "none"（キューにも入れない）
+        - 営業時間判定より先に評価する（時間外受信でもクールダウン中なら
+          キュー投入しない → CD7 の 17:59/18:01 境界）
+        - cooldown_minutes=0（デフォルト）でクールダウンなし = 後方互換 → CD5
 
     timestamp の方針（C11, C12）:
         - event_timestamp_ms はLINEイベントの timestamp（ms epoch）
@@ -574,6 +583,8 @@ def decide_reply_action(reply_message, now_dt: datetime, event_timestamp_ms,
     """
     if resolve_reply(reply_message) is None:
         return "none"
+    if check_reply_cooldown(last_reply_at, now_dt, cooldown_minutes):
+        return "none"  # クールダウン中（→ CD1, CD7）
     if not is_business_open(now_dt, business_hours,
                             respond_on_holidays=respond_on_holidays,
                             is_holiday_fn=is_holiday_fn):
@@ -586,6 +597,93 @@ def decide_reply_action(reply_message, now_dt: datetime, event_timestamp_ms,
     if age > token_max_age_sec:
         return "queue"  # token 失効 → キュー経由で Push（→ C6）
     return "reply"      # 負の age も新鮮扱い（→ C12）
+
+
+# ---------------------------------------------------------------------------
+# 返信クールダウン（v1.3.1）
+# 患者は複数枚送信が常態のため、同一相手へ一度返信したら一定時間は
+# 返信を送らない（保存・印刷は全枚数実行）。
+#
+# 【adversarial シナリオ（CD1-CD9）】
+#   CD1. 3枚連続受信 → 返信は1通のみ（2枚目以降は none。キューにも入れない）
+#   CD2. 別人同士は互いに影響しない（履歴は userId 毎）
+#   CD3. 境界: 経過がクールダウン未満 → 抑止 / ちょうど経過 → 解除（送る）
+#   CD4. 再起動を跨いでも維持（履歴は JSON 永続化。dict ⇔ JSON 往復可能な形）
+#   CD5. cooldown_minutes=0 → クールダウンなし（従来動作・後方互換）
+#   CD6. クールダウン中でも保存・印刷は全実行（plan_pipeline は影響を受けない）
+#   CD7. Push 送信成功後もクールダウン開始（17:59 即返信 → 18:01 受信(時間外)
+#        → キュー投入もしない = 二重送信防止）
+#   CD8. 返信失敗時は last_reply_at を更新しない（呼び出し側契約:
+#        失敗したのに10分沈黙する事故防止）
+#   CD9. config 非数値・範囲外でも例外なし（normalize_cooldown_minutes）
+#
+# 【時計ずれの方針】 last_reply_at が未来時刻（時計を戻した等）の場合は
+#   「クールダウン外」扱い（余分な1通が出る方が、長時間の無言より軽微）
+# ---------------------------------------------------------------------------
+
+REPLY_COOLDOWN_DEFAULT_MIN = 10
+REPLY_COOLDOWN_MAX_MIN = 120
+REPLY_HISTORY_MAX = 500  # 履歴上限（超過時は最終返信が最も古い相手から削除）
+
+
+def normalize_cooldown_minutes(value, fallback=REPLY_COOLDOWN_DEFAULT_MIN) -> int:
+    """クールダウン分数を 0〜120 に正規化。非数値は fallback（それも不正なら10）→ CD9"""
+    if isinstance(value, bool):
+        value = None
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        try:
+            n = int(fallback)
+        except (TypeError, ValueError):
+            return REPLY_COOLDOWN_DEFAULT_MIN
+    if n < 0:
+        return 0
+    if n > REPLY_COOLDOWN_MAX_MIN:
+        return REPLY_COOLDOWN_MAX_MIN
+    return n
+
+
+def check_reply_cooldown(last_reply_iso, now_dt: datetime, cooldown_minutes) -> bool:
+    """クールダウン中なら True（= 返信を抑止。キューにも入れない）。
+
+    - cooldown_minutes <= 0 → 常に False（クールダウンなし → CD5）
+    - last_reply_iso が None/不正 → False（履歴なし = 送ってよい）
+    - 経過 < cooldown → True / ちょうど cooldown 経過 → False（解除 → CD3）
+    - 未来時刻（時計ずれ）→ False（モジュール方針コメント参照）
+    """
+    minutes = normalize_cooldown_minutes(cooldown_minutes, fallback=0)
+    if minutes <= 0:
+        return False
+    try:
+        last = datetime.fromisoformat(str(last_reply_iso))
+    except (TypeError, ValueError):
+        return False
+    elapsed = (now_dt - last).total_seconds()
+    if elapsed < 0:
+        return False  # 未来時刻 → クールダウン外
+    return elapsed < minutes * 60
+
+
+def update_reply_history(history, user_id, now_iso,
+                         max_size=REPLY_HISTORY_MAX) -> dict:
+    """返信履歴 {userId: last_reply_iso} を非破壊で更新した新しい辞書を返す。
+
+    - userId 空・now_iso 非文字列は変更なし
+    - 上限超過時は last_reply_at が最も古いエントリから削除（ローテーション → CD4）
+    """
+    base = {k: v for k, v in history.items()
+            if isinstance(k, str) and isinstance(v, str)} \
+        if isinstance(history, dict) else {}
+    uid = normalize_user_id(user_id)
+    if not uid or not isinstance(now_iso, str) or not now_iso:
+        return base
+    base[uid] = now_iso
+    if len(base) > max_size:
+        # ISO文字列は辞書順=時系列順。古い順に超過分を削除
+        for old_uid, _ in sorted(base.items(), key=lambda kv: kv[1])[:len(base) - max_size]:
+            del base[old_uid]
+    return base
 
 
 # ---------------------------------------------------------------------------

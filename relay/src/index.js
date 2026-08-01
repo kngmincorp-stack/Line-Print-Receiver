@@ -68,26 +68,78 @@ async function checkBearer(request, secret) {
   return timingSafeEqualStr(auth.slice(7).trim(), secret);
 }
 
-async function handleWebhook(request, env) {
-  if (!env.LINE_CHANNEL_SECRET) {
-    return jsonResponse(503, { error: "secret not configured" });
-  }
-  const bodyBytes = new Uint8Array(await request.arrayBuffer());
-  const sig = request.headers.get("X-Line-Signature") || "";
-  const ok = await verifyLineSignature(env.LINE_CHANNEL_SECRET, bodyBytes, sig);
-  if (!ok) {
-    return jsonResponse(403, { error: "bad signature" });
-  }
+// ---------------------------------------------------------------------------
+// 一時診断機能（障害調査用。原因特定後に撤去予定）
+// /webhook 到達を署名検証の成否に関わらず常に記録する。
+// 個人情報（userId・メッセージ内容）は記録しない。
+// ---------------------------------------------------------------------------
+const DIAG_PREFIX = "diag:";
+const DIAG_TTL_SECONDS = 3600; // 1時間
 
-  let data;
+async function saveDiag(env, diag) {
+  try {
+    const key = `${DIAG_PREFIX}${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    await env.EVENTS.put(key, JSON.stringify(diag), {
+      expirationTtl: DIAG_TTL_SECONDS,
+    });
+  } catch (e) {
+    // 診断記録の失敗で本処理を止めない
+  }
+}
+
+async function handleWebhook(request, env) {
+  const diag = {
+    ts: new Date().toISOString(),
+    secretConfigured: !!env.LINE_CHANNEL_SECRET,
+    sigPresent: false,
+    sigValid: false,
+    bodyLen: 0,
+    eventCount: 0,
+    eventTypes: [],
+    storedCount: 0,
+    destination: "",   // Bot User ID（宛先チャネルの識別のみ。個人情報ではない）
+    ua: request.headers.get("User-Agent") || "",
+  };
+
+  const bodyBytes = new Uint8Array(await request.arrayBuffer());
+  diag.bodyLen = bodyBytes.length;
+  const sig = request.headers.get("X-Line-Signature") || "";
+  diag.sigPresent = !!sig;
+
+  // body は署名検証の成否に関わらず（安全に）パースして種別だけ記録
+  let data = null;
   try {
     data = JSON.parse(new TextDecoder().decode(bodyBytes));
   } catch (e) {
+    data = null;
+  }
+  if (data && Array.isArray(data.events)) {
+    diag.eventCount = data.events.length;
+    diag.eventTypes = data.events.map((ev) =>
+      ev && typeof ev === "object" ? String(ev.type || "?") : "?");
+    diag.destination = typeof data.destination === "string" ? data.destination : "";
+  }
+
+  // 署名検証成功時のみ診断を記録する。
+  // （不正署名・secret未設定でも書き込むと、第三者の /webhook 連打で
+  //   KV 無料枠 1,000 writes/日 を枯渇させられ、正規イベントの保存失敗
+  //   = 受信欠落につながるため。診断の主目的「LINEが配送したか」は維持される）
+  if (!env.LINE_CHANNEL_SECRET) {
+    return jsonResponse(503, { error: "secret not configured" });
+  }
+
+  diag.sigValid = await verifyLineSignature(env.LINE_CHANNEL_SECRET, bodyBytes, sig);
+  if (!diag.sigValid) {
+    return jsonResponse(403, { error: "bad signature" }); // 記録なし
+  }
+
+  if (data === null) {
     // 署名は正しいが JSON 不正（通常起きない）→ LINE への再送を防ぐため 200
+    await saveDiag(env, diag);
     return jsonResponse(200, { status: "ok", stored: 0 });
   }
 
-  const events = Array.isArray(data && data.events) ? data.events : [];
+  const events = Array.isArray(data.events) ? data.events : [];
   let stored = 0;
   for (const ev of events) {
     // 中継対象: message（text も含む: PC 側の受信履歴記録に必要）と
@@ -106,7 +158,32 @@ async function handleWebhook(request, env) {
     });
     stored++;
   }
+  diag.storedCount = stored;
+  await saveDiag(env, diag);
   return jsonResponse(200, { status: "ok", stored });
+}
+
+async function handleDiag(request, env) {
+  if (!env.LINE_CHANNEL_SECRET) {
+    return jsonResponse(503, { error: "secret not configured" });
+  }
+  if (!(await checkBearer(request, env.LINE_CHANNEL_SECRET))) {
+    return jsonResponse(401, { error: "unauthorized" });
+  }
+  const list = await env.EVENTS.list({ prefix: DIAG_PREFIX, limit: 100 });
+  // キーは diag:<ms>_<rand> → 辞書順 ≒ 時系列。新しい順に最大20件
+  const keys = list.keys.map((k) => k.name).sort().reverse().slice(0, 20);
+  const diagnostics = [];
+  for (const name of keys) {
+    const v = await env.EVENTS.get(name);
+    if (v === null) continue;
+    try {
+      diagnostics.push({ key: name, diag: JSON.parse(v) });
+    } catch (e) {
+      // 壊れたエントリは無視
+    }
+  }
+  return jsonResponse(200, { diagnostics });
 }
 
 async function handlePoll(request, env) {
@@ -164,6 +241,9 @@ export default {
     }
     if (url.pathname === "/ack" && request.method === "POST") {
       return handleAck(request, env);
+    }
+    if (url.pathname === "/diag" && request.method === "GET") {
+      return handleDiag(request, env); // 一時診断（Bearer認証必須）
     }
     // 上記以外は全拒否（認証なしで到達できるのは /webhook のみ）
     return jsonResponse(404, { error: "not found" });

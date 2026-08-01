@@ -889,5 +889,126 @@ class TestHolidays(unittest.TestCase):
             "reply")
 
 
+# ===========================================================================
+# v1.3.1 返信クールダウン（CD1-CD9）
+# ===========================================================================
+class TestReplyCooldown(unittest.TestCase):
+
+    def _ts(self, dt, age_sec=0):
+        return int((dt.timestamp() - age_sec) * 1000)
+
+    def _decide(self, now, last_reply_at=None, cooldown=10, reply="返信します"):
+        return routing.decide_reply_action(
+            reply, now, self._ts(now), DEFAULT_BH,
+            last_reply_at=last_reply_at, cooldown_minutes=cooldown)
+
+    def test_CD1_three_images_one_reply(self):
+        """CD1: 3枚連続受信 → 1枚目のみ reply、2・3枚目は none（キュー投入なし）"""
+        now = at(MON, 10, 0)
+        history = {}
+        # 1枚目: 履歴なし → reply → 送信成功で履歴更新
+        self.assertEqual(self._decide(now, history.get("U1")), "reply")
+        history = routing.update_reply_history(history, "U1", now.isoformat())
+        # 2枚目（10秒後）・3枚目（30秒後）→ none
+        for sec in (10, 30):
+            later = now + timedelta(seconds=sec)
+            self.assertEqual(self._decide(later, history.get("U1")), "none")
+
+    def test_CD2_different_users_independent(self):
+        """CD2: 別人同士は互いに影響しない"""
+        now = at(MON, 10, 0)
+        history = routing.update_reply_history({}, "U1", now.isoformat())
+        later = now + timedelta(seconds=30)
+        self.assertEqual(self._decide(later, history.get("U1")), "none")   # U1は抑止
+        self.assertEqual(self._decide(later, history.get("U2")), "reply")  # U2は通常
+
+    def test_CD3_boundary(self):
+        """CD3: 9分59秒経過=抑止 / ちょうど10分=解除 / 10分1秒=解除"""
+        base = at(MON, 10, 0)
+        last = base.isoformat()
+        self.assertEqual(self._decide(base + timedelta(minutes=9, seconds=59), last), "none")
+        self.assertEqual(self._decide(base + timedelta(minutes=10), last), "reply")
+        self.assertEqual(self._decide(base + timedelta(minutes=10, seconds=1), last), "reply")
+        # check_reply_cooldown 単体でも境界確認
+        self.assertTrue(routing.check_reply_cooldown(last, base + timedelta(minutes=9, seconds=59), 10))
+        self.assertFalse(routing.check_reply_cooldown(last, base + timedelta(minutes=10), 10))
+
+    def test_CD4_history_json_roundtrip_and_rotation(self):
+        """CD4: 履歴はJSON往復可能（再起動跨ぎ永続の形）+ 上限ローテーション"""
+        import json as _json
+        now = at(MON, 10, 0)
+        history = {}
+        for i in range(7):
+            ts = (now + timedelta(minutes=i)).isoformat()
+            history = routing.update_reply_history(history, f"U{i}", ts, max_size=5)
+        self.assertEqual(len(history), 5)
+        self.assertNotIn("U0", history)  # 最も古い返信の相手から削除
+        self.assertNotIn("U1", history)
+        self.assertIn("U6", history)
+        # JSON 往復（永続化形式）
+        restored = _json.loads(_json.dumps(history))
+        self.assertEqual(restored, history)
+        self.assertEqual(self._decide(now + timedelta(minutes=7),
+                                      restored.get("U6")), "none")  # 復元後も抑止有効
+
+    def test_CD5_zero_cooldown_legacy_behavior(self):
+        """CD5: cooldown=0 → クールダウンなし（直後でも従来どおり返信）"""
+        now = at(MON, 10, 0)
+        last = now.isoformat()
+        self.assertEqual(self._decide(now + timedelta(seconds=1), last, cooldown=0), "reply")
+        self.assertFalse(routing.check_reply_cooldown(last, now, 0))
+        # デフォルト引数（省略）でも従来動作 = 後方互換
+        self.assertEqual(routing.decide_reply_action(
+            "返信", now + timedelta(seconds=1), self._ts(now), DEFAULT_BH), "reply")
+
+    def test_CD6_print_and_save_unaffected(self):
+        """CD6: クールダウン中でも保存・印刷の計画は通常どおり全実行"""
+        now = at(MON, 10, 0)
+        d = routing.resolve_routing("U123", ACCOUNTS, default_save_folder="D:\\d")
+        plan = routing.plan_pipeline(d, print_enabled=True)
+        action = routing.decide_reply_action(
+            plan.reply_message, now, self._ts(now), DEFAULT_BH,
+            last_reply_at=now.isoformat(), cooldown_minutes=10)
+        self.assertEqual(action, "none")     # 返信のみ抑止
+        self.assertTrue(plan.do_print)       # 印刷は通常
+        self.assertEqual(plan.copies, 3)
+        self.assertEqual(plan.save_folder, "D:\\line\\tanaka")  # 保存は通常
+
+    def test_CD7_after_hours_cooldown_no_queue(self):
+        """CD7: 17:59 即返信 → 18:01 受信（時間外）→ クールダウン中なので
+        キュー投入もしない（Push二重送信防止）"""
+        last = at(MON, 17, 59).isoformat()
+        now = at(MON, 18, 1)  # 営業時間外
+        self.assertEqual(self._decide(now, last), "none")     # queue ではない
+        # クールダウンが切れていれば従来どおり queue
+        self.assertEqual(self._decide(at(MON, 18, 30), last), "queue")
+
+    def test_CD9_invalid_config_and_history(self):
+        """CD9: 非数値config・不正履歴でも例外なし"""
+        self.assertEqual(routing.normalize_cooldown_minutes("abc"), 10)
+        self.assertEqual(routing.normalize_cooldown_minutes(None), 10)
+        self.assertEqual(routing.normalize_cooldown_minutes("15"), 15)
+        self.assertEqual(routing.normalize_cooldown_minutes(-5), 0)
+        self.assertEqual(routing.normalize_cooldown_minutes(999), 120)
+        self.assertEqual(routing.normalize_cooldown_minutes(0), 0)
+        self.assertEqual(routing.normalize_cooldown_minutes(True), 10)  # bool は不正扱い
+        now = at(MON, 10, 0)
+        # 不正な last_reply_at → クールダウン外（例外なし）
+        for bad in (None, "", "not-a-date", 123, {}):
+            self.assertFalse(routing.check_reply_cooldown(bad, now, 10), repr(bad))
+        # 未来時刻（時計ずれ）→ クールダウン外（方針コメントどおり）
+        future = (now + timedelta(hours=1)).isoformat()
+        self.assertFalse(routing.check_reply_cooldown(future, now, 10))
+        # 履歴コンテナ不正でも例外なし
+        self.assertEqual(routing.update_reply_history(None, "U1", "t"), {"U1": "t"})
+        self.assertEqual(routing.update_reply_history("bad", "", "t"), {})
+        self.assertEqual(routing.update_reply_history({}, "U1", None), {})
+
+    def test_CD_staff_empty_reply_still_none(self):
+        """職員（返信文空）はクールダウン以前に none（履歴記録は呼び出し側でスキップ）"""
+        now = at(MON, 10, 0)
+        self.assertEqual(self._decide(now, None, reply=""), "none")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
