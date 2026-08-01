@@ -46,6 +46,8 @@ CONFIG_FILE = "config.json"
 PROCESSED_FILE = "processed_ids.json"  # 二重印刷防止用の処理済みmessageId永続化
 PENDING_FILE = "pending_replies.json"  # 営業時間外の保留返信キュー（永続化）
 REPLY_HISTORY_FILE = "reply_history.json"  # 送信者毎の最終返信時刻（クールダウン用・永続化）
+SAVED_FILES_FILE = "saved_files.json"      # 保存ファイル記録（1日後自動削除用・永続化）
+AUTO_DELETE_CHECK_INTERVAL_MS = 60 * 60 * 1000  # 自動削除チェック間隔（1時間）
 GLOBAL_PRINTER_LABEL = "（全体設定に従う）"  # アカウント毎プリンターの既定選択肢
 PENDING_FLUSH_INTERVAL_MS = 60 * 1000  # 保留返信のフラッシュ間隔（1分）
 FOLLOWERS_FETCH_CAP = 500              # 友だち一覧の表示名解決の上限（レート配慮）
@@ -214,6 +216,9 @@ class AccountDialog(tk.Toplevel):
         self._printer_initial = raw_printer.strip() if isinstance(raw_printer, str) else ""
         self.var_print_enabled = tk.BooleanVar(
             value=routing.coerce_bool(acc.get("print_enabled"), default=True))
+        # v1.3.2: 保存から1日後の自動削除（デフォルトOFF）
+        self.var_auto_delete = tk.BooleanVar(
+            value=routing.coerce_bool(acc.get("auto_delete_1day"), default=False))
 
         if not self._is_edit:
             for uid, info in (known_senders or {}).items():
@@ -294,6 +299,10 @@ class AccountDialog(tk.Toplevel):
         ttk.Label(frm, text="印刷部数:").grid(row=4, column=0, sticky="e", **pad)
         ttk.Spinbox(frm, from_=1, to=99, textvariable=self.var_copies, width=6).grid(
             row=4, column=1, sticky="w", **pad)
+
+        ttk.Checkbutton(frm, text="保存から1日後にファイルを自動削除する",
+                        variable=self.var_auto_delete).grid(
+            row=5, column=1, columnspan=2, sticky="w", **pad)
         frm.columnconfigure(1, weight=1)
 
         frm2 = ttk.LabelFrame(self, text="定型文返信メッセージ（空欄 = 返信しない）")
@@ -501,6 +510,7 @@ class AccountDialog(tk.Toplevel):
             "reply_message": self.txt_reply.get("1.0", "end-1c"),
             "printer_name": printer,
             "print_enabled": bool(self.var_print_enabled.get()),
+            "auto_delete_1day": bool(self.var_auto_delete.get()),
         }
         self.destroy()
 
@@ -567,6 +577,11 @@ class LinePrintReceiver:
         self._reply_history_lock = threading.Lock()
         self._reply_history = self._load_reply_history()
 
+        # 保存ファイルの1日後自動削除（v1.3.2）: normcaseパス -> {ts, user_id}
+        self._saved_files_lock = threading.Lock()
+        self._saved_files = self._load_saved_files()
+        self._auto_delete_running = False
+
         # データ
         self.accounts: list = []          # 登録アカウント（dictのリスト）
         self.known_senders: dict = {}     # 受信履歴 userId -> {display_name, last_received}
@@ -589,7 +604,14 @@ class LinePrintReceiver:
         self.var_print_enabled = tk.BooleanVar(value=True)
         self.var_holiday_respond = tk.BooleanVar(value=False)  # 祝日も対応（応答）する
         self.var_cooldown_min = tk.IntVar(value=routing.REPLY_COOLDOWN_DEFAULT_MIN)
+        self.var_auto_mark_read = tk.BooleanVar(value=True)    # 自動既読（v1.3.2）
         self._default_reply_text = ""
+
+        # 自動既読のエラー抑制（v1.3.2）
+        self._mark_read_4xx_logged = False
+        self._mark_read_err_streak = 0
+        # 起動時更新確認の再試行（1回のみ）
+        self._update_retry_scheduled = False
 
         self._load_config()
         self._build_ui()
@@ -678,18 +700,20 @@ class LinePrintReceiver:
         tree_frame = ttk.Frame(tab)
         tree_frame.pack(fill="both", expand=True, padx=8, pady=(2, 4))
 
-        cols = ("name", "copies", "folder", "printer", "reply")
+        cols = ("name", "copies", "folder", "printer", "reply", "autodel")
         self.tree_accounts = ttk.Treeview(tree_frame, columns=cols, show="headings", height=12)
         self.tree_accounts.heading("name", text="表示名")
         self.tree_accounts.heading("copies", text="部数")
         self.tree_accounts.heading("folder", text="保存先")
         self.tree_accounts.heading("printer", text="プリンター")
         self.tree_accounts.heading("reply", text="返信文")
-        self.tree_accounts.column("name", width=120, minwidth=80)
+        self.tree_accounts.heading("autodel", text="1日削除")
+        self.tree_accounts.column("name", width=110, minwidth=80)
         self.tree_accounts.column("copies", width=44, minwidth=40, anchor="center", stretch=False)
-        self.tree_accounts.column("folder", width=220, minwidth=120)
-        self.tree_accounts.column("printer", width=120, minwidth=70)
-        self.tree_accounts.column("reply", width=60, minwidth=50, anchor="center", stretch=False)
+        self.tree_accounts.column("folder", width=200, minwidth=120)
+        self.tree_accounts.column("printer", width=110, minwidth=70)
+        self.tree_accounts.column("reply", width=56, minwidth=50, anchor="center", stretch=False)
+        self.tree_accounts.column("autodel", width=60, minwidth=54, anchor="center", stretch=False)
 
         sb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree_accounts.yview)
         self.tree_accounts.configure(yscrollcommand=sb.set)
@@ -752,7 +776,11 @@ class LinePrintReceiver:
 
         ttk.Checkbutton(frm, text="受信した画像を自動印刷する（カラー）",
                         variable=self.var_print_enabled).grid(
-            row=8, column=1, columnspan=2, sticky="w", padx=6, pady=(0, 6))
+            row=8, column=1, columnspan=2, sticky="w", padx=6, pady=(0, 2))
+
+        ttk.Checkbutton(frm, text="受信メッセージに自動で既読を付ける",
+                        variable=self.var_auto_mark_read).grid(
+            row=9, column=1, columnspan=2, sticky="w", padx=6, pady=(0, 6))
         frm.columnconfigure(1, weight=1)
         self._reload_printers(initial=True)
 
@@ -906,6 +934,8 @@ class LinePrintReceiver:
                 acc.get("save_folder", "") or "（全体設定）",
                 printer_disp,
                 "あり" if reply else "なし",
+                "ON" if routing.coerce_bool(acc.get("auto_delete_1day"),
+                                            default=False) else "OFF",
             ))
 
     def _selected_account_index(self):
@@ -966,7 +996,12 @@ class LinePrintReceiver:
         self.log_text.configure(state="disabled")
 
     def _log_safe(self, msg: str):
-        self.root.after(0, self._log, msg)
+        try:
+            self.root.after(0, self._log, msg)
+        except Exception:
+            # 終了処理中（root破棄後）に例外ハンドラ内から呼ばれても
+            # ワーカースレッドを死なせない（v1.3.2 耐性総点検）
+            pass
 
     # -----------------------------------------------------------------------
     # 設定 保存/読込
@@ -988,6 +1023,8 @@ class LinePrintReceiver:
                 routing.coerce_bool(cfg.get("respond_on_holidays"), default=False))
             self.var_cooldown_min.set(routing.normalize_cooldown_minutes(
                 cfg.get("reply_cooldown_minutes")))
+            self.var_auto_mark_read.set(
+                routing.coerce_bool(cfg.get("auto_mark_read"), default=True))
             self.accounts = [a for a in cfg.get("accounts", []) if isinstance(a, dict)]
             self.var_default_folder.set(cfg.get("default_save_folder", ""))
             try:
@@ -1024,6 +1061,7 @@ class LinePrintReceiver:
             "print_enabled": self.var_print_enabled.get(),
             "respond_on_holidays": bool(self.var_holiday_respond.get()),
             "reply_cooldown_minutes": self._get_cooldown_minutes(),
+            "auto_mark_read": bool(self.var_auto_mark_read.get()),
             "known_senders": dict(self.known_senders),
             "github_repo": self._github_repo,
             "business_hours": self._collect_business_hours(),
@@ -1126,6 +1164,102 @@ class LinePrintReceiver:
                 pass  # 永続化失敗してもメモリ上のクールダウンは機能する
 
     # -----------------------------------------------------------------------
+    # 保存ファイルの1日後自動削除（v1.3.2）
+    # -----------------------------------------------------------------------
+    def _load_saved_files(self) -> dict:
+        path = os.path.join(self.app_dir, SAVED_FILES_FILE)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return {k: v for k, v in data.items()
+                        if isinstance(k, str) and isinstance(v, dict)}
+        except Exception:
+            pass
+        return {}
+
+    def _save_saved_files_locked(self):
+        """_saved_files_lock 保持中に呼ぶこと。"""
+        try:
+            path = os.path.join(self.app_dir, SAVED_FILES_FILE)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(self._saved_files, f, ensure_ascii=False, indent=1)
+        except Exception:
+            pass
+
+    def _record_saved_file(self, saved_path: str, user_id: str):
+        """登録アカウントの保存分を記録（チェック状態に関わらず全登録分を記録。
+        後から自動削除ONにした場合も過去分に効くようにするため）。"""
+        import time as _time
+        with self._saved_files_lock:
+            self._saved_files = routing.add_saved_file(
+                self._saved_files, saved_path, user_id, _time.time())
+            self._save_saved_files_locked()
+
+    def _auto_delete_tick(self):
+        """起動10秒後+1時間毎の自動削除チェック（実削除はワーカーへ）。"""
+        self.root.after(AUTO_DELETE_CHECK_INTERVAL_MS, self._auto_delete_tick)
+        try:
+            if self._auto_delete_running:
+                return
+            with self._saved_files_lock:
+                if not self._saved_files:
+                    return
+            self._auto_delete_running = True
+            threading.Thread(target=self._auto_delete_worker, daemon=True).start()
+        except Exception as e:
+            self._log(f"自動削除チェックエラー（次回再試行）: {e}")
+
+    def _auto_delete_worker(self):
+        import time as _time
+        try:
+            with self._saved_files_lock:
+                snapshot = dict(self._saved_files)
+
+            to_delete, to_forget = routing.select_files_to_delete(
+                snapshot, list(self.accounts), _time.time())
+
+            removed_paths = list(to_forget)
+            for path, _uid in to_delete:
+                try:
+                    if os.path.isfile(path):
+                        # 安全設計: フルパス完全一致のファイルのみ。フォルダは削除しない
+                        os.remove(path)
+                        self._log_safe(f"自動削除: {os.path.basename(path)}（保存から1日経過）")
+                        removed_paths.append(path)
+                    else:
+                        # 既に存在しない → 記録だけ掃除
+                        removed_paths.append(path)
+                except Exception as e:
+                    # 失敗 → ファイル・記録とも保持して次回再試行
+                    self._log_safe(f"自動削除失敗（次回再試行）: {path} ({e})")
+
+            # 手動削除等で既に存在しないファイルの記録も掃除。
+            # isfile 判定はロック外で実施（切断NAS等でブロックしても
+            # 保存記録待ちのパイプラインを止めない）。記録の除去だけロック内
+            stale = []
+            for p in snapshot:
+                if any(os.path.normcase(p) == os.path.normcase(r)
+                       for r in removed_paths):
+                    continue  # 既に除去予定
+                try:
+                    if not os.path.isfile(p):
+                        stale.append(p)
+                except Exception:
+                    pass
+
+            with self._saved_files_lock:
+                sf = routing.remove_saved_entries(self._saved_files, removed_paths)
+                if stale:
+                    sf = routing.remove_saved_entries(sf, stale)
+                self._saved_files = sf
+                self._save_saved_files_locked()
+        except Exception as e:
+            self._log_safe(f"自動削除処理エラー（次回再試行）: {e}")
+        finally:
+            self._auto_delete_running = False
+
+    # -----------------------------------------------------------------------
     # 保留返信キュー（営業時間外の返信繰り延べ / v1.2.0）
     # -----------------------------------------------------------------------
     def _load_pending_replies(self) -> list:
@@ -1165,19 +1299,26 @@ class LinePrintReceiver:
             self._log_safe("同一内容の保留返信があるため集約しました（送信は1通のみ）")
 
     def _pending_flush_tick(self):
-        """1分毎の保留返信フラッシュ（メインスレッド。実送信はワーカーへ）。"""
+        """1分毎の保留返信フラッシュ（メインスレッド。実送信はワーカーへ）。
+
+        次周期の予約を先頭で行い、以降で何が起きてもタイマー連鎖が
+        途切れないようにする（v1.3.2 耐性総点検）。
+        """
         self.root.after(PENDING_FLUSH_INTERVAL_MS, self._pending_flush_tick)
-        if self._flush_running:
-            return
-        token = self.var_token.get().strip()
-        if not token:
-            return
-        with self._pending_lock:
-            if not self._pending_replies:
+        try:
+            if self._flush_running:
                 return
-        self._flush_running = True
-        threading.Thread(target=self._flush_pending_worker,
-                         args=(token,), daemon=True).start()
+            token = self.var_token.get().strip()
+            if not token:
+                return
+            with self._pending_lock:
+                if not self._pending_replies:
+                    return
+            self._flush_running = True
+            threading.Thread(target=self._flush_pending_worker,
+                             args=(token,), daemon=True).start()
+        except Exception as e:
+            self._log(f"保留返信チェックエラー（次回再試行）: {e}")
 
     def _flush_pending_worker(self, token: str):
         try:
@@ -1290,12 +1431,16 @@ class LinePrintReceiver:
         self._log("受信を開始しました（3秒間隔で確認）")
         self._log(print_note)
 
-        # LINE Webhook URL を中継サーバーへ自動設定
-        self._set_line_webhook_url(token, webhook_url)
-
-        # ポーリング開始
         self._relay_fail_counts = {}
         self._poll_stop = threading.Event()
+
+        # LINE Webhook URL の自動設定（v1.3.2: 起動直後のネットワーク未接続に
+        # 備え、バックオフ付きで成功まで再試行するワーカーへ変更）
+        threading.Thread(
+            target=self._webhook_register_worker,
+            args=(token, webhook_url, self._poll_stop), daemon=True).start()
+
+        # ポーリング開始
         self._poll_thread = threading.Thread(
             target=self._poll_worker,
             args=(relay_url, secret, self._poll_stop), daemon=True)
@@ -1304,8 +1449,30 @@ class LinePrintReceiver:
         self._receiving = True
         self._update_tray_icon()
 
-    def _set_line_webhook_url(self, token: str, webhook_url: str):
-        """LINE Messaging API の Webhook URL を自動設定"""
+    def _webhook_register_worker(self, token: str, webhook_url: str,
+                                 stop_event: threading.Event):
+        """Webhook URL 自動登録をバックオフ付きで成功まで再試行（v1.3.2）。
+
+        10→30→60→120→300秒（以後最大5分間隔）。受信停止で中断。
+        ネットワーク未接続（getaddrinfo failed 等）は穏当なログのみ。
+        4xx（トークン不正等）は再試行しても直らないためエラーログして終了。
+        """
+        attempt = 0
+        while not stop_event.is_set():
+            result = self._set_line_webhook_url(token, webhook_url)
+            if result != "retry":
+                return  # "ok"（成功）または "fatal"（再試行無意味）
+            if attempt == 0:
+                self._log_safe("ネットワーク接続を待っています…（接続後にLINE連携を自動設定します）")
+            delay = relay_client.backoff_seconds(attempt)
+            attempt += 1
+            stop_event.wait(delay)
+
+    def _set_line_webhook_url(self, token: str, webhook_url: str) -> str:
+        """LINE Messaging API の Webhook URL を設定。
+
+        Returns: "ok"=成功 / "fatal"=4xx等で再試行しても直らない / "retry"=一時エラー
+        """
         url = f"{LINE_API_BASE}/v2/bot/channel/webhook/endpoint"
         payload = json.dumps({"endpoint": webhook_url}).encode()
         req = urllib.request.Request(url, data=payload, method="PUT", headers={
@@ -1313,14 +1480,21 @@ class LinePrintReceiver:
             "Content-Type": "application/json",
         })
         try:
-            with urllib.request.urlopen(req, context=_ssl_ctx) as resp:
+            with urllib.request.urlopen(req, timeout=15, context=_ssl_ctx):
                 pass
-            self._log(f"LINE Webhook URL 自動設定完了: {webhook_url}")
+            self._log_safe(f"LINE Webhook URL 自動設定完了: {webhook_url}")
+            return "ok"
         except urllib.error.HTTPError as e:
+            if e.code in (408, 429) or e.code >= 500:
+                # レート制限・タイムアウト・サーバー側エラーは一時的 → 再試行
+                return "retry"
             body = e.read().decode(errors="replace")
-            self._log(f"LINE Webhook URL設定エラー ({e.code}): {body}")
-        except Exception as e:
-            self._log(f"LINE Webhook URL設定エラー: {e}")
+            self._log_safe(f"LINE Webhook URL設定エラー ({e.code}): {body[:120]}\n"
+                           "（Channel Access Token を確認してください）")
+            return "fatal"
+        except Exception:
+            # ネットワーク未接続等 → ワーカー側がバックオフ再試行（生エラーは出さない）
+            return "retry"
 
     def _stop_server(self):
         was_receiving = self._receiving
@@ -1431,6 +1605,11 @@ class LinePrintReceiver:
                 _, uid, _ = routing.extract_event_fields(event)
                 self._log_safe(f"友だち解除を受信: {uid[:8]}...（受信履歴は保持）")
             if etype == "message":
+                # 自動既読（v1.3.2）: text/sticker 等の非画像 message にも既読を付ける
+                # （redelivery は余剰API呼び出し防止のため除外）
+                dc = event.get("deliveryContext")
+                if not (isinstance(dc, dict) and dc.get("isRedelivery")):
+                    self._mark_as_read(routing.extract_mark_as_read_token(event))
                 self._log_safe(f"スキップ: {reason}")
             return "skip"
 
@@ -1439,6 +1618,10 @@ class LinePrintReceiver:
             # at-least-once 配送での再配達・ACK失敗後の再取得 → 二重印刷防止
             self._log_safe(f"処理済みのためスキップ (msg: {msg_id})")
             return "skip"
+
+        # 自動既読（v1.3.2）: dedup 判定後に実行（処理済み再取得・再配達での
+        # 余剰API呼び出し防止）。失敗してもパイプラインに影響させない
+        self._mark_as_read(routing.extract_mark_as_read_token(event))
 
         completed = self._process_image_event(event)
         if not completed:
@@ -1536,6 +1719,14 @@ class LinePrintReceiver:
                 return True
             self._log_safe("保存失敗のため中止（次回再試行）")
             return False
+
+        # 保存記録（v1.3.2 自動削除用。登録アカウント分のみ。未登録者は記録しない
+        # = 削除対象外。チェックOFFでも記録し、後からONにした場合に過去分へ効かせる）
+        if decision.is_registered:
+            try:
+                self._record_saved_file(saved_path, decision.user_id)
+            except Exception as e:
+                self._log_safe(f"保存記録エラー（自動削除の対象外になります）: {e}")
 
         # 一時ファイル後始末（保存成功時のみ）
         if tmp_path:
@@ -1660,6 +1851,51 @@ class LinePrintReceiver:
             self._log_safe(f"保存エラー ({folder}): {e}")
             return None
 
+    def _mark_as_read(self, mark_token: str):
+        """受信メッセージに既読を付ける（v1.3.2）。
+
+        LINE公式: POST /v2/bot/chat/markAsRead {"markAsReadToken": "..."}
+        （トークンは webhook の message イベント由来。前提条件: LINE Official
+        Account Manager の応答設定で「チャット」ON。OFFなら自動既読でAPI不要）
+
+        いかなる失敗でも例外を外へ出さない（パイプラインに影響させない）。
+        4xx はアカウント/設定がAPI非対応の可能性 → 一度だけ案内ログ。
+        その他の失敗は初回+20回毎のみログ（抑制）。
+        """
+        try:
+            if not mark_token or not self.var_auto_mark_read.get():
+                return
+            access_token = self.var_token.get().strip()
+            if not access_token:
+                return
+            url = f"{LINE_API_BASE}/v2/bot/chat/markAsRead"
+            payload = json.dumps({"markAsReadToken": mark_token}).encode()
+            req = urllib.request.Request(url, data=payload, headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+            })
+            try:
+                with urllib.request.urlopen(req, timeout=10, context=_ssl_ctx):
+                    pass
+                self._mark_read_err_streak = 0
+            except urllib.error.HTTPError as e:
+                if 400 <= e.code < 500:
+                    if not self._mark_read_4xx_logged:
+                        self._mark_read_4xx_logged = True
+                        self._log_safe(
+                            f"自動既読エラー ({e.code}): このアカウントでは自動既読を"
+                            "利用できない可能性があります（チャット設定OFF等。以後この通知は省略）")
+                else:
+                    self._mark_read_err_streak += 1
+                    if self._mark_read_err_streak == 1 or self._mark_read_err_streak % 20 == 0:
+                        self._log_safe(f"自動既読エラー ({e.code})（受信処理は継続）")
+            except Exception as e:
+                self._mark_read_err_streak += 1
+                if self._mark_read_err_streak == 1 or self._mark_read_err_streak % 20 == 0:
+                    self._log_safe(f"自動既読エラー: {e}（受信処理は継続）")
+        except Exception:
+            pass  # 想定外でもポーリングスレッドを死なせない
+
     def _send_reply(self, reply_token: str, reply_text: str) -> bool:
         """Reply API 送信。成功 True（呼び出し側がクールダウン履歴を更新）。"""
         token = self.var_token.get().strip()
@@ -1782,6 +2018,16 @@ class LinePrintReceiver:
                 messagebox.showinfo("更新確認", f"最新版です (v{self._version})")
 
     def _on_update_error(self, err: str, auto: bool = False):
+        # v1.3.2: 起動時（auto）の失敗は5分後に1回だけ再試行（起動直後の
+        # ネットワーク未接続対策）。エラー詳細の生ログは出さず穏当な文言に
+        if auto and not self._update_retry_scheduled:
+            self._update_retry_scheduled = True
+            self._log("更新の確認に失敗しました。更新確認を後で再試行します。")
+            try:
+                self.root.after(5 * 60 * 1000, self._auto_check_update)
+            except Exception:
+                pass
+            return
         self._log(f"更新確認エラー: {err}")
         if not auto:
             self.btn_check_update_manual.configure(state="normal")
@@ -2033,6 +2279,8 @@ if not errorlevel 1 goto waitloop
         self.root.after(1500, self._auto_start)
         # 保留返信フラッシュ: 起動5秒後に初回（起動時が営業時間内なら即送信）→以降1分毎
         self.root.after(5000, self._pending_flush_tick)
+        # 保存ファイルの自動削除: 起動10秒後に初回 →以降1時間毎（v1.3.2）
+        self.root.after(10000, self._auto_delete_tick)
         self.root.mainloop()
 
     def _on_close(self):

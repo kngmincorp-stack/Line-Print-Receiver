@@ -203,6 +203,29 @@ def extract_event_fields(event) -> tuple:
     return (msg_id, user_id, reply_token)
 
 
+def extract_mark_as_read_token(event) -> str:
+    """message イベントから markAsReadToken を安全に取り出す（v1.3.2 自動既読用）。
+
+    LINE公式ドキュメント（Mark messages as read）+ line-openapi webhook.yml:
+      - トークンは Webhook の message イベントの **message オブジェクト側**
+        （event["message"]["markAsReadToken"]）に付与される
+      - POST /v2/bot/chat/markAsRead に {"markAsReadToken": "..."} で
+        そのメッセージ以前が全て既読になる。トークンに有効期限なし
+      - 前提条件: LINE Official Account Manager の応答設定で「チャット」ON
+        （チャットOFFの場合は自動的に既読になるためAPI自体が不要）
+
+    - message イベント以外（follow等）→ ""（トークンは付与されない）
+    - message 欠落・非dict・トークン欠落・非文字列・不正イベント → ""（例外なし）
+    """
+    if not isinstance(event, dict) or event.get("type") != "message":
+        return ""
+    message = event.get("message")
+    if not isinstance(message, dict):
+        return ""
+    token = message.get("markAsReadToken")
+    return token if isinstance(token, str) else ""
+
+
 # ---------------------------------------------------------------------------
 # 正規化ヘルパー
 # ---------------------------------------------------------------------------
@@ -744,6 +767,123 @@ def select_pending_to_send(pending, now_dt: datetime, business_hours,
         else:
             keep.append(p)
     return to_send, to_discard, keep
+
+
+# ---------------------------------------------------------------------------
+# 保存ファイルの1日後自動削除（v1.3.2 / Cloud Printer done_files.json 方式）
+#
+# ファイルの mtime には頼らない（移動で mtime が保持されるため）。
+# 保存成功時に「保存日時」を saved_files.json に記録し、それを基準に判定する。
+#
+# 【adversarial シナリオ（AD1-AD9）】
+#   AD1. 24時間±境界: 24h未満は残す / ちょうど24h経過で削除対象
+#   AD2. チェックOFFアカウントのファイルは削除対象にならない（記録は保持）
+#   AD3. 未登録者の保存分は記録しない（app側契約）。記録に残る「もはや
+#        登録されていないuserId」のエントリは削除実行せず記録からのみ除去
+#        （アカウント削除後の誤削除防止）
+#   AD4. 後からONにした場合、過去の保存分（記録済み）も削除対象になる
+#        （チェック状態に関わらず全登録アカウント分を記録しているため）
+#   AD5. 記録破損（ts欠落・非数値・非dict値・全体非dict）でも例外なし
+#   AD6. ファイルが既に存在しない → 削除実行せず記録だけ掃除（app側）
+#   AD7. 記録は JSON 往復可能（再起動を跨いで確実に削除）
+#   AD8. パスの大文字小文字違いは同一視（os.path.normcase で正規化）
+#   AD9. 記録上限（5000件）超過時は最古から追い出し
+#
+# 【安全設計】削除はフルパス完全一致のファイルのみ。フォルダは絶対に削除しない
+# （app 側で os.path.isfile 確認のうえ os.remove のみ使用）
+# ---------------------------------------------------------------------------
+import os as _os
+
+AUTO_DELETE_AFTER_SEC = 24 * 3600
+SAVED_FILES_MAX = 5000
+
+
+def add_saved_file(saved_files, path, user_id, ts_epoch,
+                   max_size=SAVED_FILES_MAX) -> dict:
+    """保存記録 {normcaseパス: {ts, user_id}} を非破壊で更新した辞書を返す。
+
+    - パスは os.path.normcase で正規化（大文字小文字違いを同一視 → AD8）
+    - 上限超過時は ts が最古のエントリから削除（→ AD9）
+    - path/user_id 空・ts 非数値は変更なし（例外なし）
+    """
+    base = {k: v for k, v in saved_files.items()
+            if isinstance(k, str) and isinstance(v, dict)} \
+        if isinstance(saved_files, dict) else {}
+    uid = normalize_user_id(user_id)
+    if not isinstance(path, str) or not path.strip() or not uid:
+        return base
+    try:
+        ts = float(ts_epoch)
+    except (TypeError, ValueError):
+        return base
+    base[_os.path.normcase(path)] = {"ts": ts, "user_id": uid}
+    if len(base) > max_size:
+        def _ts_of(item):
+            try:
+                return float(item[1].get("ts"))
+            except (TypeError, ValueError):
+                return 0.0
+        for old_path, _ in sorted(base.items(), key=_ts_of)[:len(base) - max_size]:
+            del base[old_path]
+    return base
+
+
+def select_files_to_delete(saved_files, accounts, now_epoch,
+                           max_age_sec=AUTO_DELETE_AFTER_SEC) -> tuple:
+    """自動削除の対象を選定する（非破壊）。
+
+    Returns:
+        (to_delete, to_forget)
+        to_delete: [(path, user_id)] auto_delete_1day=ON の登録アカウントの
+                   記録で、保存から max_age_sec 以上経過（ちょうど経過も含む → AD1）
+        to_forget: [path] 削除は実行せず記録から除去すべきもの
+                   （登録から消えた userId → AD3 / ts 不正 → AD5）
+        上記以外（期限未達・チェックOFF）は保持（どちらにも含めない → AD2）
+    """
+    to_delete, to_forget = [], []
+    if not isinstance(saved_files, dict):
+        return to_delete, to_forget
+    acc_list = accounts if isinstance(accounts, (list, tuple)) else []
+    registered = {}
+    for acc in acc_list:
+        if isinstance(acc, dict):
+            uid = normalize_user_id(acc.get("user_id"))
+            if uid:
+                registered[uid] = coerce_bool(acc.get("auto_delete_1day"), default=False)
+    try:
+        now = float(now_epoch)
+    except (TypeError, ValueError):
+        return to_delete, to_forget
+    for path, info in saved_files.items():
+        if not isinstance(path, str):
+            continue
+        if not isinstance(info, dict):
+            to_forget.append(path)  # 破損 → 記録掃除（→ AD5）
+            continue
+        uid = normalize_user_id(info.get("user_id"))
+        if not uid or uid not in registered:
+            to_forget.append(path)  # 登録から消えた → 削除せず記録のみ除去（→ AD3）
+            continue
+        try:
+            ts = float(info.get("ts"))
+        except (TypeError, ValueError):
+            to_forget.append(path)  # 保存日時不明 → 判定不能のため削除しない（→ AD5）
+            continue
+        if registered[uid] and now - ts >= max_age_sec:
+            to_delete.append((path, uid))  # → AD1, AD4
+        # 期限未達 / チェックOFF → 保持（→ AD2）
+    return to_delete, to_forget
+
+
+def remove_saved_entries(saved_files, paths) -> dict:
+    """保存記録から指定パス群を除去した新しい辞書を返す（normcase同一視 → AD8）。"""
+    base = {k: v for k, v in saved_files.items()} \
+        if isinstance(saved_files, dict) else {}
+    if not paths:
+        return base
+    targets = {_os.path.normcase(p) for p in paths if isinstance(p, str)}
+    return {k: v for k, v in base.items()
+            if not (isinstance(k, str) and _os.path.normcase(k) in targets)}
 
 
 # ---------------------------------------------------------------------------

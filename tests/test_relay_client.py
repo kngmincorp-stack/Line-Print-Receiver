@@ -116,6 +116,27 @@ class TestSelectAckKeys(unittest.TestCase):
         self.assertEqual(ack, ["evt:u"])
 
 
+class TestBackoffSeconds(unittest.TestCase):
+    """v1.3.2 起動時ネットワーク待ちのバックオフ純粋ロジック"""
+
+    def test_schedule_progression(self):
+        """10→30→60→120→300秒、以後は最大5分で頭打ち"""
+        expected = [10, 30, 60, 120, 300, 300, 300]
+        self.assertEqual([relay_client.backoff_seconds(i) for i in range(7)], expected)
+        self.assertEqual(relay_client.backoff_seconds(100), 300)
+
+    def test_invalid_inputs_safe(self):
+        """負数・非数値でも例外なし（先頭値にフォールバック）"""
+        self.assertEqual(relay_client.backoff_seconds(-1), 10)
+        self.assertEqual(relay_client.backoff_seconds(None), 10)
+        self.assertEqual(relay_client.backoff_seconds("abc"), 10)
+        self.assertEqual(relay_client.backoff_seconds("3"), 120)  # 数値文字列は解釈
+
+    def test_custom_schedule(self):
+        self.assertEqual(relay_client.backoff_seconds(0, schedule=(5,)), 5)
+        self.assertEqual(relay_client.backoff_seconds(9, schedule=(5, 7)), 7)
+
+
 class TestProcessedDedup(unittest.TestCase):
 
     def test_add_and_check(self):

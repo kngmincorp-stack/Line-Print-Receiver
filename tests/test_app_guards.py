@@ -101,7 +101,10 @@ class TestB1AutoDialogSuppression(unittest.TestCase):
             box = _ForbiddenBox()
             self.m.messagebox = box
 
-            app._on_update_error("simulated network error", True)   # auto エラー
+            # auto エラー1回目 → 5分後の再試行を予約し穏当なログ（v1.3.2）
+            app._on_update_error("simulated network error", True)
+            # auto エラー2回目（再試行後の失敗想定）→ 通常ログ・ダイアログなし
+            app._on_update_error("simulated network error 2", True)
             app._latest_version = "99.9.9"
             app._latest_zip_url = "https://example.invalid/x.zip"
             app._apply_update(auto=True)                            # auto 適用起点
@@ -109,7 +112,9 @@ class TestB1AutoDialogSuppression(unittest.TestCase):
             app._on_update_checked("99.9.8", None, True)
 
             self.assertEqual(box.calls, [])
-            self.assertIn("更新確認エラー", app.log_text.get("1.0", "end"))
+            log = app.log_text.get("1.0", "end")
+            self.assertIn("更新確認を後で再試行します", log)   # 1回目: 再試行案内
+            self.assertIn("更新確認エラー", log)               # 2回目: 通常ログ
         finally:
             app.root.destroy()
 
@@ -290,6 +295,79 @@ class TestReplyCooldownRecording(unittest.TestCase):
         self.assertNotIn("Ucooldown", self.app._reply_history)
         self.assertFalse(os.path.isfile(
             os.path.join(self.tmpdir, "reply_history.json")))
+
+
+class TestAutoDeleteWorker(unittest.TestCase):
+    """v1.3.2 自動削除のアプリ層検証: 実ファイル削除・OFFは残る・
+    既に存在しないファイルは記録だけ掃除（AD6）・記録の永続化。"""
+
+    def setUp(self):
+        import tempfile as _tf
+        self.m = _app_module
+        self.tmpdir = _tf.mkdtemp(prefix="lineprint_deltest_")
+        self.app = self.m.LinePrintReceiver(autostart=True)
+        self.app.app_dir = self.tmpdir          # saved_files.json をtmpへ
+        self.app._save_config = lambda: None
+
+    def tearDown(self):
+        try:
+            self.app.root.destroy()
+        except Exception:
+            pass
+        import shutil as _sh
+        _sh.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _make_file(self, name):
+        path = os.path.join(self.tmpdir, name)
+        with open(path, "wb") as f:
+            f.write(b"img")
+        return path
+
+    def test_worker_deletes_only_enabled_and_expired(self):
+        import time as _time
+        now = _time.time()
+        self.app.accounts = [
+            {"user_id": "Uon", "auto_delete_1day": True},
+            {"user_id": "Uoff", "auto_delete_1day": False},
+        ]
+        old_on = self._make_file("old_on.jpg")      # ON+期限超過 → 削除される
+        new_on = self._make_file("new_on.jpg")      # ON+期限未達 → 残る
+        old_off = self._make_file("old_off.jpg")    # OFF+期限超過 → 残る
+        ghost = os.path.join(self.tmpdir, "ghost.jpg")  # 記録のみ存在 → 記録掃除(AD6)
+
+        sf = {}
+        sf = self.m.routing.add_saved_file(sf, old_on, "Uon", now - 25 * 3600)
+        sf = self.m.routing.add_saved_file(sf, new_on, "Uon", now - 1 * 3600)
+        sf = self.m.routing.add_saved_file(sf, old_off, "Uoff", now - 25 * 3600)
+        sf = self.m.routing.add_saved_file(sf, ghost, "Uon", now - 25 * 3600)
+        self.app._saved_files = sf
+
+        self.app._auto_delete_worker()  # 同期実行
+
+        self.assertFalse(os.path.isfile(old_on))   # 削除された
+        self.assertTrue(os.path.isfile(new_on))    # 期限未達は残る
+        self.assertTrue(os.path.isfile(old_off))   # OFFは残る
+        # 記録: 削除分・ghost は除去、new_on/old_off は保持
+        keys = set(self.app._saved_files.keys())
+        self.assertNotIn(os.path.normcase(old_on), keys)
+        self.assertNotIn(os.path.normcase(ghost), keys)
+        self.assertIn(os.path.normcase(new_on), keys)
+        self.assertIn(os.path.normcase(old_off), keys)
+        # 永続化ファイルが書かれている（再起動跨ぎ）
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.tmpdir, "saved_files.json")))
+
+    def test_record_saved_file_only_for_registered(self):
+        """保存記録はアプリ側契約: 登録アカウントのみ（未登録は呼ばれない）。
+        記録APIが正しくファイルへ永続化されることも確認"""
+        target = self._make_file("rec.jpg")
+        self.app._record_saved_file(target, "Uon")
+        self.assertIn(os.path.normcase(target), self.app._saved_files)
+        import json as _json
+        with open(os.path.join(self.tmpdir, "saved_files.json"),
+                  encoding="utf-8") as f:
+            on_disk = _json.load(f)
+        self.assertIn(os.path.normcase(target), on_disk)
 
 
 class TestB2SingletonMutex(unittest.TestCase):

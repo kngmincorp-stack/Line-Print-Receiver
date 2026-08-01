@@ -1010,5 +1010,203 @@ class TestReplyCooldown(unittest.TestCase):
         self.assertEqual(self._decide(now, None, reply=""), "none")
 
 
+# ===========================================================================
+# v1.3.2 自動既読（markAsReadToken 抽出）
+# ===========================================================================
+class TestMarkAsReadToken(unittest.TestCase):
+    """トークンは message オブジェクト側（event["message"]["markAsReadToken"]）に
+    付与される（LINE公式ドキュメント + line-openapi webhook.yml で確認）。"""
+
+    def test_message_with_token(self):
+        """message.markAsReadToken からトークンを取り出せる（画像・テキストとも）"""
+        for mtype in ("image", "text", "sticker"):
+            ev = image_event()
+            ev["message"]["type"] = mtype
+            ev["message"]["markAsReadToken"] = "tok123"
+            self.assertEqual(routing.extract_mark_as_read_token(ev), "tok123")
+
+    def test_event_level_token_not_used(self):
+        """イベント直下の markAsReadToken は誤配置なので使わない（過剰抽出防止）"""
+        ev = image_event()
+        ev["markAsReadToken"] = "wrong-place"
+        self.assertEqual(routing.extract_mark_as_read_token(ev), "")
+
+    def test_missing_token_returns_empty(self):
+        """トークン欠落（旧イベント・中継の過去分等）→ ""（例外なし）"""
+        self.assertEqual(routing.extract_mark_as_read_token(image_event()), "")
+
+    def test_missing_or_bad_message_safe(self):
+        """message 欠落・非dict でも例外なし → "" """
+        for bad_msg in (None, "not-a-dict", 123, []):
+            ev = {"type": "message", "message": bad_msg}
+            self.assertEqual(routing.extract_mark_as_read_token(ev), "")
+        self.assertEqual(routing.extract_mark_as_read_token({"type": "message"}), "")
+
+    def test_non_message_events_no_token(self):
+        """follow/unfollow 等にはトークンを付けない（message イベント限定）"""
+        for etype in ("follow", "unfollow", "postback"):
+            ev = {"type": etype,
+                  "message": {"markAsReadToken": "tok123"},
+                  "source": {"type": "user", "userId": "U1"}}
+            self.assertEqual(routing.extract_mark_as_read_token(ev), "")
+
+    def test_malformed_inputs_safe(self):
+        """非文字列トークン・不正イベントでも例外なし → ""（既読は諦め処理継続）"""
+        ev = image_event()
+        for bad_tok in (123, None, [], {}):
+            ev["message"]["markAsReadToken"] = bad_tok
+            self.assertEqual(routing.extract_mark_as_read_token(ev), "")
+        for bad_ev in (None, "", 123, [], {}):
+            self.assertEqual(routing.extract_mark_as_read_token(bad_ev), "")
+
+    def test_official_webhook_shape_fixture(self):
+        """公式 webhook.yml 準拠の実イベント形フィクスチャで抽出成功"""
+        ev = {
+            "type": "message",
+            "mode": "active",
+            "timestamp": 1785587755000,
+            "webhookEventId": "01H810YECXQQZ37VAXPF6H9QDV",
+            "deliveryContext": {"isRedelivery": False},
+            "replyToken": "757913772c4646b784d4b7ce46d12671",
+            "source": {"type": "user", "userId": "U4af4980629..."},
+            "message": {
+                "id": "444573844083572737",
+                "type": "image",
+                "quoteToken": "q3Plxr4AgKd...",
+                "markAsReadToken": "30yhdy2320ahri3...",
+                "contentProvider": {"type": "line"},
+            },
+        }
+        self.assertEqual(routing.extract_mark_as_read_token(ev), "30yhdy2320ahri3...")
+
+
+# ===========================================================================
+# v1.3.2 保存ファイルの1日後自動削除（AD1-AD9）
+# ===========================================================================
+import os as _os_t  # noqa: E402
+
+DAY = 24 * 3600
+DEL_ACCOUNTS = [
+    {"user_id": "Uon", "display_name": "削除ON", "auto_delete_1day": True},
+    {"user_id": "Uoff", "display_name": "削除OFF", "auto_delete_1day": False},
+    {"user_id": "Unokey", "display_name": "キーなし"},  # v1.3.1以前のレコード
+]
+
+
+class TestAutoDelete(unittest.TestCase):
+
+    def _rec(self, path, uid, ts):
+        return routing.add_saved_file({}, path, uid, ts)
+
+    def test_AD1_24h_boundary(self):
+        """AD1: 24h未満は残す / ちょうど24h・超過は削除対象"""
+        now = 1_000_000_000.0
+        sf = {}
+        sf = routing.add_saved_file(sf, "D:\\a\\just.jpg", "Uon", now - DAY)        # ちょうど
+        sf = routing.add_saved_file(sf, "D:\\a\\over.jpg", "Uon", now - DAY - 1)    # 超過
+        sf = routing.add_saved_file(sf, "D:\\a\\young.jpg", "Uon", now - DAY + 1)   # 未満
+        to_delete, to_forget = routing.select_files_to_delete(sf, DEL_ACCOUNTS, now)
+        deleted_paths = {p for p, _ in to_delete}
+        self.assertIn(_os_t.path.normcase("D:\\a\\just.jpg"), deleted_paths)
+        self.assertIn(_os_t.path.normcase("D:\\a\\over.jpg"), deleted_paths)
+        self.assertNotIn(_os_t.path.normcase("D:\\a\\young.jpg"), deleted_paths)
+        self.assertEqual(to_forget, [])  # 期限未達は記録保持
+
+    def test_AD2_off_account_kept(self):
+        """AD2: チェックOFF（またはキーなし）アカウントのファイルは削除対象外・記録保持"""
+        now = 1_000_000_000.0
+        sf = routing.add_saved_file({}, "D:\\a\\off.jpg", "Uoff", now - 10 * DAY)
+        sf = routing.add_saved_file(sf, "D:\\a\\nokey.jpg", "Unokey", now - 10 * DAY)
+        to_delete, to_forget = routing.select_files_to_delete(sf, DEL_ACCOUNTS, now)
+        self.assertEqual(to_delete, [])
+        self.assertEqual(to_forget, [])
+
+    def test_AD3_unregistered_forgotten_not_deleted(self):
+        """AD3: 登録から消えたuserIdの記録 → 削除実行せず記録からのみ除去（誤削除防止）"""
+        now = 1_000_000_000.0
+        sf = routing.add_saved_file({}, "D:\\a\\gone.jpg", "Udeleted", now - 10 * DAY)
+        to_delete, to_forget = routing.select_files_to_delete(sf, DEL_ACCOUNTS, now)
+        self.assertEqual(to_delete, [])
+        self.assertEqual(to_forget, [_os_t.path.normcase("D:\\a\\gone.jpg")])
+        # 記録除去の適用
+        sf2 = routing.remove_saved_entries(sf, to_forget)
+        self.assertEqual(sf2, {})
+
+    def test_AD4_enable_later_applies_to_past(self):
+        """AD4: 後からONにすると過去の保存分（記録済み）も削除対象になる"""
+        now = 1_000_000_000.0
+        sf = routing.add_saved_file({}, "D:\\a\\past.jpg", "Uoff", now - 3 * DAY)
+        # OFFの間は対象外
+        to_delete, _ = routing.select_files_to_delete(sf, DEL_ACCOUNTS, now)
+        self.assertEqual(to_delete, [])
+        # ONへ変更 → 同じ記録が対象化
+        flipped = [dict(a, auto_delete_1day=True) if a["user_id"] == "Uoff" else a
+                   for a in DEL_ACCOUNTS]
+        to_delete2, _ = routing.select_files_to_delete(sf, flipped, now)
+        self.assertEqual([p for p, _ in to_delete2],
+                         [_os_t.path.normcase("D:\\a\\past.jpg")])
+
+    def test_AD5_corrupt_records_safe(self):
+        """AD5: 記録破損でも例外なし（ts不正→記録掃除のみ、非dict値→掃除、全体非dict→空）"""
+        now = 1_000_000_000.0
+        sf = {
+            "D:\\a\\nots.jpg": {"user_id": "Uon"},                 # ts欠落
+            "D:\\a\\badts.jpg": {"user_id": "Uon", "ts": "abc"},   # ts非数値
+            "D:\\a\\notdict.jpg": "broken",                        # 値が非dict
+            "D:\\a\\nouid.jpg": {"ts": now - 2 * DAY},             # uid欠落
+        }
+        to_delete, to_forget = routing.select_files_to_delete(sf, DEL_ACCOUNTS, now)
+        self.assertEqual(to_delete, [])
+        self.assertEqual(len(to_forget), 4)
+        # 全体が非dict / accounts不正 / now不正でも例外なし
+        self.assertEqual(routing.select_files_to_delete(None, DEL_ACCOUNTS, now), ([], []))
+        self.assertEqual(routing.select_files_to_delete(sf, None, now)[0], [])
+        self.assertEqual(routing.select_files_to_delete(sf, DEL_ACCOUNTS, "bad"), ([], []))
+        # add側の不正入力
+        self.assertEqual(routing.add_saved_file({}, "", "Uon", now), {})
+        self.assertEqual(routing.add_saved_file({}, "D:\\a\\x.jpg", "", now), {})
+        self.assertEqual(routing.add_saved_file({}, "D:\\a\\x.jpg", "Uon", "abc"), {})
+        self.assertEqual(routing.add_saved_file("broken", "D:\\a\\x.jpg", "Uon", now),
+                         {_os_t.path.normcase("D:\\a\\x.jpg"): {"ts": now, "user_id": "Uon"}})
+
+    def test_AD7_json_roundtrip(self):
+        """AD7: 記録はJSON往復可能（再起動を跨いで削除が効く）"""
+        import json as _json
+        now = 1_000_000_000.0
+        sf = routing.add_saved_file({}, "D:\\a\\p.jpg", "Uon", now - 2 * DAY)
+        restored = _json.loads(_json.dumps(sf))
+        to_delete, _ = routing.select_files_to_delete(restored, DEL_ACCOUNTS, now)
+        self.assertEqual(len(to_delete), 1)
+
+    def test_AD8_normcase_dedup_and_remove(self):
+        """AD8: パスの大文字小文字違いは同一視（重複記録しない・除去も一致）"""
+        now = 1_000_000_000.0
+        sf = routing.add_saved_file({}, "D:\\Save\\IMG.jpg", "Uon", now)
+        sf = routing.add_saved_file(sf, "d:\\save\\img.JPG", "Uon", now + 1)
+        self.assertEqual(len(sf), 1)  # 同一ファイル扱い（上書き）
+        sf2 = routing.remove_saved_entries(sf, ["D:\\SAVE\\img.jpg"])
+        self.assertEqual(sf2, {})
+
+    def test_AD9_rotation(self):
+        """AD9: 上限超過時は最古から追い出し"""
+        now = 1_000_000_000.0
+        sf = {}
+        for i in range(7):
+            sf = routing.add_saved_file(sf, f"D:\\a\\f{i}.jpg", "Uon", now + i,
+                                        max_size=5)
+        self.assertEqual(len(sf), 5)
+        self.assertNotIn(_os_t.path.normcase("D:\\a\\f0.jpg"), sf)
+        self.assertNotIn(_os_t.path.normcase("D:\\a\\f1.jpg"), sf)
+        self.assertIn(_os_t.path.normcase("D:\\a\\f6.jpg"), sf)
+
+    def test_remove_entries_non_destructive(self):
+        original = routing.add_saved_file({}, "D:\\a\\x.jpg", "Uon", 1.0)
+        routing.remove_saved_entries(original, ["D:\\a\\x.jpg"])
+        self.assertEqual(len(original), 1)  # 元は不変
+        # paths空・不正でも例外なし
+        self.assertEqual(routing.remove_saved_entries(original, []), original)
+        self.assertEqual(routing.remove_saved_entries(original, [123, None]), original)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

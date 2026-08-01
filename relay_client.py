@@ -29,6 +29,27 @@ MAX_FAILS = 5           # 同一イベントの処理失敗をこの回数で諦
 PROCESSED_MAX = 2000    # 処理済み messageId リストの上限（FIFOローテーション）
 
 
+BACKOFF_SCHEDULE = (10, 30, 60, 120, 300)  # 秒。最大5分間隔で成功まで再試行
+
+
+def backoff_seconds(attempt, schedule=BACKOFF_SCHEDULE) -> int:
+    """リトライバックオフの待機秒を返す純粋関数（v1.3.2 起動時ネットワーク待ち用）。
+
+    - attempt: 0始まりの失敗回数（0=初回失敗後）→ 10, 30, 60, 120, 300, 300, ...
+    - スケジュール末尾で頭打ち（最大5分間隔）
+    - 非数値・負数は先頭値（例外なし）
+    """
+    try:
+        i = int(attempt)
+    except (TypeError, ValueError):
+        i = 0
+    if i < 0:
+        i = 0
+    if i >= len(schedule):
+        i = len(schedule) - 1
+    return schedule[i]
+
+
 class RelayError(Exception):
     """中継サーバーとの通信エラー（一般）。"""
 
