@@ -1,27 +1,116 @@
 /**
- * line-print-relay — LINE Webhook 中継 Worker (LINE Print Receiver v1.1.0)
+ * line-print-relay — LINE Webhook 中継 Worker (LINE Print Receiver)
  *
- * 薬局PCに ngrok を入れずに LINE Webhook を受信するための中継。
+ * v2: ストレージを KV から Durable Object (SQLite) に全面移行。
+ *   - 旧KV設計は /poll 毎に KV list を呼ぶため 3秒ポーリングで約28,800 list/日
+ *     となり、KV無料枠（list 1,000回/日）を大幅超過して受信停止の危険があった
+ *   - 単一 DO インスタンス（idFromName("queue")）+ SQLite で強整合・枠内運用
+ *   - 外部APIは完全互換（薬局PCアプリは無変更で動作）:
+ *       POST /webhook : LINE署名検証 → message/follow/unfollow を保存 → {status,stored}
+ *       GET  /poll    : Bearer channel_secret → {events:[{key,event}]} 上限100
+ *       POST /ack     : {keys:[...]} → {deleted:N}
+ *       GET  /diag    : 診断記録（署名成功時のみ保存・最大20件・1時間で掃除）
+ *     ステータスコード（403/401/503/404）・キー形式 evt:{ms}_{id} も現行と同一
  *
- *   POST /webhook : LINE Platform からの Webhook。X-Line-Signature を
- *                   HMAC-SHA256 (鍵 = LINE_CHANNEL_SECRET) で検証し、
- *                   message イベントのみ KV へ保存 (TTL 24h) → 即 200。
- *   GET  /poll    : PC アプリのポーリング。Bearer <channel_secret> 認証。
- *                   未処理イベント一覧 (上限100) を返す。
- *   POST /ack     : 同認証。処理済みキーを KV から削除。
- *
- * セキュリティ設計:
- *   - 認証なしで到達できるのは /webhook のみ（LINE 署名必須。不一致 403）
+ * セキュリティ設計（従来どおり）:
+ *   - 認証なしで到達できるのは /webhook のみ（LINE署名必須。不一致 403）
  *   - 秘密はコードに埋め込まない（wrangler secret LINE_CHANNEL_SECRET のみ）
- *   - 画像本体は一切通さない・保存しない。KV にはイベント JSON のみ + TTL 24h
+ *   - 画像本体は一切通さない・保存しない。イベント JSON のみ + 24h で掃除
  *   - 比較は全て SHA-256 ハッシュ後の定数時間比較
  */
 
-const KV_PREFIX = "evt:";
-const KV_TTL_SECONDS = 86400; // 24h
+import { DurableObject } from "cloudflare:workers";
+
+const KV_PREFIX = "evt:";               // キー形式は旧KV版と互換（アプリのACK選定が evt: フィルタ）
+const DIAG_PREFIX = "diag:";
+const EVENT_TTL_MS = 24 * 60 * 60 * 1000; // イベント保持 24h
+const DIAG_TTL_MS = 60 * 60 * 1000;       // 診断保持 1h
 const POLL_LIMIT = 100;
+const DIAG_LIMIT = 20;
+const CLEANUP_MIN_INTERVAL_MS = 60 * 1000; // 掃除は最短1分間隔（SQLite行操作の節約）
 const RELAY_EVENT_TYPES = new Set(["message", "follow", "unfollow"]);
 
+// ---------------------------------------------------------------------------
+// Durable Object: イベントキュー + 診断記録（SQLite バックエンド）
+// ---------------------------------------------------------------------------
+export class RelayQueue extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS events (
+      key TEXT PRIMARY KEY,
+      event_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    )`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS diag (
+      key TEXT PRIMARY KEY,
+      diag_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    )`);
+    this._lastCleanup = 0;
+  }
+
+  _cleanup(force = false) {
+    const now = Date.now();
+    if (!force && now - this._lastCleanup < CLEANUP_MIN_INTERVAL_MS) return;
+    this._lastCleanup = now;
+    this.sql.exec("DELETE FROM events WHERE created_at < ?", now - EVENT_TTL_MS);
+    this.sql.exec("DELETE FROM diag WHERE created_at < ?", now - DIAG_TTL_MS);
+  }
+
+  /** イベント保存: entries = [{key, json}] → 保存件数 */
+  storeEvents(entries) {
+    this._cleanup();
+    const now = Date.now();
+    let stored = 0;
+    for (const e of entries) {
+      if (!e || typeof e.key !== "string" || typeof e.json !== "string") continue;
+      this.sql.exec(
+        "INSERT OR REPLACE INTO events (key, event_json, created_at) VALUES (?, ?, ?)",
+        e.key, e.json, now);
+      stored++;
+    }
+    return stored;
+  }
+
+  /** 未処理イベント一覧（古い順・上限付き）→ [{key, event_json}] */
+  listEvents(limit = POLL_LIMIT) {
+    this._cleanup();
+    return this.sql.exec(
+      "SELECT key, event_json FROM events ORDER BY key LIMIT ?", limit).toArray();
+  }
+
+  /** 処理済みキー削除 → 受理件数（旧KV版と同じ「有効形式キー数」を返す互換仕様） */
+  deleteEvents(keys) {
+    let deleted = 0;
+    for (const key of keys) {
+      if (typeof key !== "string" || !key.startsWith(KV_PREFIX)) continue;
+      this.sql.exec("DELETE FROM events WHERE key = ?", key);
+      deleted++;
+    }
+    return deleted;
+  }
+
+  /** 診断記録の保存（署名検証成功時のみ呼ばれる） */
+  storeDiag(diagJson) {
+    this._cleanup();
+    const key = `${DIAG_PREFIX}${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    this.sql.exec(
+      "INSERT OR REPLACE INTO diag (key, diag_json, created_at) VALUES (?, ?, ?)",
+      key, String(diagJson), Date.now());
+  }
+
+  /** 診断記録の一覧（新しい順・最大20件）→ [{key, diag_json}] */
+  listDiag(limit = DIAG_LIMIT) {
+    this._cleanup(true); // 1時間掃除を確実に反映
+    return this.sql.exec(
+      "SELECT key, diag_json FROM diag ORDER BY key DESC LIMIT ?", limit).toArray();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP 層（署名検証・認証は Worker 側。ストレージ操作は DO へ RPC）
+// ---------------------------------------------------------------------------
 function jsonResponse(status, obj) {
   return new Response(JSON.stringify(obj), {
     status,
@@ -61,30 +150,15 @@ async function verifyLineSignature(secret, bodyBytes, signature) {
   return timingSafeEqualStr(expected, signature || "");
 }
 
-/** /poll・/ack 用の Bearer 認証（値は channel_secret 兼用。新しい鍵は作らない） */
+/** /poll・/ack・/diag 用の Bearer 認証（値は channel_secret 兼用） */
 async function checkBearer(request, secret) {
   const auth = request.headers.get("Authorization") || "";
   if (!auth.startsWith("Bearer ")) return false;
   return timingSafeEqualStr(auth.slice(7).trim(), secret);
 }
 
-// ---------------------------------------------------------------------------
-// 一時診断機能（障害調査用。原因特定後に撤去予定）
-// /webhook 到達を署名検証の成否に関わらず常に記録する。
-// 個人情報（userId・メッセージ内容）は記録しない。
-// ---------------------------------------------------------------------------
-const DIAG_PREFIX = "diag:";
-const DIAG_TTL_SECONDS = 3600; // 1時間
-
-async function saveDiag(env, diag) {
-  try {
-    const key = `${DIAG_PREFIX}${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    await env.EVENTS.put(key, JSON.stringify(diag), {
-      expirationTtl: DIAG_TTL_SECONDS,
-    });
-  } catch (e) {
-    // 診断記録の失敗で本処理を止めない
-  }
+function queueStub(env) {
+  return env.RELAY_QUEUE.get(env.RELAY_QUEUE.idFromName("queue"));
 }
 
 async function handleWebhook(request, env) {
@@ -106,7 +180,6 @@ async function handleWebhook(request, env) {
   const sig = request.headers.get("X-Line-Signature") || "";
   diag.sigPresent = !!sig;
 
-  // body は署名検証の成否に関わらず（安全に）パースして種別だけ記録
   let data = null;
   try {
     data = JSON.parse(new TextDecoder().decode(bodyBytes));
@@ -120,30 +193,28 @@ async function handleWebhook(request, env) {
     diag.destination = typeof data.destination === "string" ? data.destination : "";
   }
 
-  // 署名検証成功時のみ診断を記録する。
-  // （不正署名・secret未設定でも書き込むと、第三者の /webhook 連打で
-  //   KV 無料枠 1,000 writes/日 を枯渇させられ、正規イベントの保存失敗
-  //   = 受信欠落につながるため。診断の主目的「LINEが配送したか」は維持される）
+  // 署名検証成功時のみ診断を記録（第三者連打による枠消費・受信欠落の防止）
   if (!env.LINE_CHANNEL_SECRET) {
     return jsonResponse(503, { error: "secret not configured" });
   }
-
   diag.sigValid = await verifyLineSignature(env.LINE_CHANNEL_SECRET, bodyBytes, sig);
   if (!diag.sigValid) {
     return jsonResponse(403, { error: "bad signature" }); // 記録なし
   }
 
+  const stub = queueStub(env);
+
   if (data === null) {
     // 署名は正しいが JSON 不正（通常起きない）→ LINE への再送を防ぐため 200
-    await saveDiag(env, diag);
+    await stub.storeDiag(JSON.stringify(diag));
     return jsonResponse(200, { status: "ok", stored: 0 });
   }
 
   const events = Array.isArray(data.events) ? data.events : [];
-  let stored = 0;
+  const entries = [];
   for (const ev of events) {
     // 中継対象: message（text も含む: PC 側の受信履歴記録に必要）と
-    // follow / unfollow（v1.2.0: 友だち追加の自動記録用）。
+    // follow / unfollow（友だち追加の自動記録用）。
     // 画像本体は含まれない（messageId のみ。DL は PC が LINE Content API へ直接）
     if (!ev || typeof ev !== "object" || !RELAY_EVENT_TYPES.has(ev.type)) continue;
     const msgId =
@@ -152,38 +223,12 @@ async function handleWebhook(request, env) {
         : ev.webhookEventId
           ? String(ev.webhookEventId)
           : Math.random().toString(36).slice(2, 10);
-    const key = `${KV_PREFIX}${Date.now()}_${msgId}`;
-    await env.EVENTS.put(key, JSON.stringify(ev), {
-      expirationTtl: KV_TTL_SECONDS,
-    });
-    stored++;
+    entries.push({ key: `${KV_PREFIX}${Date.now()}_${msgId}`, json: JSON.stringify(ev) });
   }
+  const stored = entries.length ? await stub.storeEvents(entries) : 0;
   diag.storedCount = stored;
-  await saveDiag(env, diag);
+  await stub.storeDiag(JSON.stringify(diag));
   return jsonResponse(200, { status: "ok", stored });
-}
-
-async function handleDiag(request, env) {
-  if (!env.LINE_CHANNEL_SECRET) {
-    return jsonResponse(503, { error: "secret not configured" });
-  }
-  if (!(await checkBearer(request, env.LINE_CHANNEL_SECRET))) {
-    return jsonResponse(401, { error: "unauthorized" });
-  }
-  const list = await env.EVENTS.list({ prefix: DIAG_PREFIX, limit: 100 });
-  // キーは diag:<ms>_<rand> → 辞書順 ≒ 時系列。新しい順に最大20件
-  const keys = list.keys.map((k) => k.name).sort().reverse().slice(0, 20);
-  const diagnostics = [];
-  for (const name of keys) {
-    const v = await env.EVENTS.get(name);
-    if (v === null) continue;
-    try {
-      diagnostics.push({ key: name, diag: JSON.parse(v) });
-    } catch (e) {
-      // 壊れたエントリは無視
-    }
-  }
-  return jsonResponse(200, { diagnostics });
 }
 
 async function handlePoll(request, env) {
@@ -193,15 +238,13 @@ async function handlePoll(request, env) {
   if (!(await checkBearer(request, env.LINE_CHANNEL_SECRET))) {
     return jsonResponse(401, { error: "unauthorized" });
   }
-  const list = await env.EVENTS.list({ prefix: KV_PREFIX, limit: POLL_LIMIT });
+  const rows = await queueStub(env).listEvents(POLL_LIMIT);
   const events = [];
-  for (const k of list.keys) {
-    const v = await env.EVENTS.get(k.name);
-    if (v === null) continue;
+  for (const row of rows) {
     try {
-      events.push({ key: k.name, event: JSON.parse(v) });
+      events.push({ key: row.key, event: JSON.parse(row.event_json) });
     } catch (e) {
-      await env.EVENTS.delete(k.name); // 壊れたエントリは除去
+      // 壊れたエントリは返さない（24h掃除で自然消滅）
     }
   }
   return jsonResponse(200, { events });
@@ -221,13 +264,27 @@ async function handleAck(request, env) {
     return jsonResponse(400, { error: "invalid json" });
   }
   const keys = Array.isArray(body && body.keys) ? body.keys : [];
-  let deleted = 0;
-  for (const key of keys) {
-    if (typeof key !== "string" || !key.startsWith(KV_PREFIX)) continue;
-    await env.EVENTS.delete(key);
-    deleted++;
-  }
+  const deleted = keys.length ? await queueStub(env).deleteEvents(keys) : 0;
   return jsonResponse(200, { deleted });
+}
+
+async function handleDiag(request, env) {
+  if (!env.LINE_CHANNEL_SECRET) {
+    return jsonResponse(503, { error: "secret not configured" });
+  }
+  if (!(await checkBearer(request, env.LINE_CHANNEL_SECRET))) {
+    return jsonResponse(401, { error: "unauthorized" });
+  }
+  const rows = await queueStub(env).listDiag(DIAG_LIMIT);
+  const diagnostics = [];
+  for (const row of rows) {
+    try {
+      diagnostics.push({ key: row.key, diag: JSON.parse(row.diag_json) });
+    } catch (e) {
+      // 壊れたエントリは無視
+    }
+  }
+  return jsonResponse(200, { diagnostics });
 }
 
 export default {
@@ -243,7 +300,7 @@ export default {
       return handleAck(request, env);
     }
     if (url.pathname === "/diag" && request.method === "GET") {
-      return handleDiag(request, env); // 一時診断（Bearer認証必須）
+      return handleDiag(request, env); // 診断（Bearer認証必須）
     }
     // 上記以外は全拒否（認証なしで到達できるのは /webhook のみ）
     return jsonResponse(404, { error: "not found" });

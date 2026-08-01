@@ -5,6 +5,16 @@ compatibility_date = "2026-07-01"
 # 秘密はここに書かない: LINE_CHANNEL_SECRET は `wrangler secret put LINE_CHANNEL_SECRET` で投入
 # （リポジトリ/リリースzipはpublicのため、コードや設定への秘密埋め込みは禁止）
 
-[[kv_namespaces]]
-binding = "EVENTS"
-id = "3a1d3c7c708e42afad678c743ea59c19"
+# v2: KV → Durable Object (SQLite) 移行
+# 旧KV設計は 3秒ポーリングの list 呼び出しで無料枠（list 1,000回/日）を超過するため、
+# 単一DOインスタンス + SQLite に全面移行（KVバインディングは撤去済み。
+# KVネームスペース 3a1d3c7c708e42afad678c743ea59c19 自体は未削除・未参照）
+
+[[durable_objects.bindings]]
+name = "RELAY_QUEUE"
+class_name = "RelayQueue"
+
+# 無料プランは SQLite バックエンドの DO のみ利用可能（new_sqlite_classes 必須）
+[[migrations]]
+tag = "v2-do-sqlite"
+new_sqlite_classes = ["RelayQueue"]
