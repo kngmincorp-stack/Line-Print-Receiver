@@ -1687,7 +1687,8 @@ class LinePrintReceiver:
         self._log_safe(f"画像受信: {who} [{kind}] (msg: {msg_id})")
 
         # --- ダウンロード（失敗時のみ全工程中止 = 再試行対象）---
-        image_data, ext = self._download_image(msg_id)
+        image_data, ext = self._download_image(
+            msg_id, event.get("timestamp") if isinstance(event, dict) else None)
         if image_data is None:
             return False
 
@@ -1822,8 +1823,27 @@ class LinePrintReceiver:
         except Exception:
             return ""
 
-    def _download_image(self, message_id: str):
-        """Content API から画像をダウンロード。(bytes, ext) / 失敗時 (None, None)。"""
+    @staticmethod
+    def _format_event_age(event_ts_ms) -> str:
+        """イベントtimestamp(ms)から「X日前」「X時間前」等の経過表現を返す。不明は ""。"""
+        try:
+            age_sec = datetime.now().timestamp() - float(event_ts_ms) / 1000.0
+        except (TypeError, ValueError):
+            return ""
+        if age_sec < 0:
+            return ""
+        if age_sec >= 86400:
+            return f"{int(age_sec // 86400)}日前"
+        if age_sec >= 3600:
+            return f"{int(age_sec // 3600)}時間前"
+        return f"{int(age_sec // 60)}分前"
+
+    def _download_image(self, message_id: str, event_ts_ms=None):
+        """Content API から画像をダウンロード。(bytes, ext) / 失敗時 (None, None)。
+
+        注意: LINE側の画像本体は「一定期間後に自動削除・期間は非保証」（公式）。
+        長時間のPC停止後のバックログ処理では期限切れでDLできない場合がある。
+        """
         token = self.var_token.get().strip()
         if not token:
             self._log_safe("Channel Access Tokenが未設定です。")
@@ -1838,6 +1858,15 @@ class LinePrintReceiver:
             with urllib.request.urlopen(req, timeout=60, context=_ssl_ctx) as resp:
                 image_data = resp.read()
                 content_type = resp.headers.get("Content-Type", "image/jpeg")
+        except urllib.error.HTTPError as e:
+            if e.code in (400, 404, 410):
+                age = self._format_event_age(event_ts_ms)
+                age_note = f"（受信: {age}）" if age else ""
+                self._log_safe(f"画像DLエラー ({e.code}): 画像の保存期限が切れている"
+                               f"可能性があります{age_note}")
+            else:
+                self._log_safe(f"画像DLエラー ({e.code})")
+            return None, None
         except Exception as e:
             self._log_safe(f"画像DLエラー: {e}")
             return None, None

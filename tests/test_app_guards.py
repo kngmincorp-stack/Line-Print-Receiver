@@ -155,7 +155,7 @@ class TestFlowOrder(unittest.TestCase):
         self.app._record_sender = lambda uid, name: None
         self.app._send_reply = lambda tok, msg: self.events.append("reply")
         self.app._mark_processed = lambda mid: None   # 永続ファイルを作らない
-        self.app._download_image = lambda mid: (b"\xff\xd8fakejpg", ".jpg")
+        self.app._download_image = lambda mid, ts=None: (b"\xff\xd8fakejpg", ".jpg")
         self.app.var_default_folder.set(self.tmpdir)
         self.app.var_print_enabled.set(True)
         self.events = []
@@ -229,7 +229,7 @@ class TestFlowOrder(unittest.TestCase):
 
     def test_download_failure_aborts_all(self):
         """DL失敗時のみ全工程中止（従来どおり retry）。印刷・保存は実行されない"""
-        self.app._download_image = lambda mid: (None, None)
+        self.app._download_image = lambda mid, ts=None: (None, None)
         status = self.app._dispatch_event(self._image_event("FLOW003"))
         self.assertEqual(status, "retry")
         self.assertNotIn("print", self.events)
@@ -252,7 +252,7 @@ class TestReplyCooldownRecording(unittest.TestCase):
         self.app._get_display_name = lambda uid: "テスト患者"
         self.app._record_sender = lambda uid, name: None
         self.app._mark_processed = lambda mid: None
-        self.app._download_image = lambda mid: (b"fakejpg", ".jpg")
+        self.app._download_image = lambda mid, ts=None: (b"fakejpg", ".jpg")
         self.app.var_default_folder.set(self.tmpdir)
         self.app.var_print_enabled.set(False)     # 印刷経路は対象外（printing不要）
         self.app.txt_default_reply.insert("1.0", "ありがとうございます")

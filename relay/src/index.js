@@ -23,7 +23,12 @@ import { DurableObject } from "cloudflare:workers";
 
 const KV_PREFIX = "evt:";               // キー形式は旧KV版と互換（アプリのACK選定が evt: フィルタ）
 const DIAG_PREFIX = "diag:";
-const EVENT_TTL_MS = 24 * 60 * 60 * 1000; // イベント保持 24h
+// イベント保持 7日（168h）。薬局PCは 8時起動〜21時シャットダウン運用のため、
+// 24h だと日曜休業を挟む停止（土21時〜月8時=35時間）で日曜受信分が期限切れになる。
+// SQLite数KB/件のため容量影響なし。
+// 注意: LINE Content API の画像本体は「一定期間後に自動削除・期間は非保証」
+// （公式ドキュメント）。イベントが残っていても画像DLは失敗しうる（アプリ側でログ案内）
+const EVENT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DIAG_TTL_MS = 60 * 60 * 1000;       // 診断保持 1h
 const POLL_LIMIT = 100;
 const DIAG_LIMIT = 20;
@@ -212,6 +217,10 @@ async function handleWebhook(request, env) {
 
   const events = Array.isArray(data.events) ? data.events : [];
   const entries = [];
+  // キーは evt:{ms}_{seq}_{id}。/poll は ORDER BY key（ms→バッチ内seq）のため
+  // バックログ一括処理でも 印刷順 = 受信順 が保たれる（同一msでの順序逆転防止）
+  const baseTs = Date.now();
+  let seq = 0;
   for (const ev of events) {
     // 中継対象: message（text も含む: PC 側の受信履歴記録に必要）と
     // follow / unfollow（友だち追加の自動記録用）。
@@ -223,7 +232,8 @@ async function handleWebhook(request, env) {
         : ev.webhookEventId
           ? String(ev.webhookEventId)
           : Math.random().toString(36).slice(2, 10);
-    entries.push({ key: `${KV_PREFIX}${Date.now()}_${msgId}`, json: JSON.stringify(ev) });
+    const seqStr = String(seq++).padStart(4, "0");
+    entries.push({ key: `${KV_PREFIX}${baseTs}_${seqStr}_${msgId}`, json: JSON.stringify(ev) });
   }
   const stored = entries.length ? await stub.storeEvents(entries) : 0;
   diag.storedCount = stored;
