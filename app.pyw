@@ -57,7 +57,7 @@ LINE_DATA_API_BASE = "https://api-data.line.me"
 DEFAULT_REPO = "kngmincorp-stack/Line-Print-Receiver"
 # 中継サーバー（Cloudflare Worker）。config.json の relay_url で上書き可
 DEFAULT_RELAY_URL = "https://line-print-relay.omotenashi-ph.workers.dev"
-POLL_INTERVAL_SEC = 3
+# ポーリング間隔は routing.poll_interval_seconds で動的決定（v1.3.3 営業時間連動）
 FALLBACK_SAVE_DIRNAME = "received"  # 保存先が完全未設定の場合の最終フォールバック
 
 
@@ -1518,11 +1518,15 @@ class LinePrintReceiver:
     # 中継サーバー ポーリング
     # -----------------------------------------------------------------------
     def _poll_worker(self, relay_url: str, secret: str, stop_event: threading.Event):
-        """3秒間隔で中継サーバーをポーリング → 各イベントを処理 → 処理完了後にACK。
+        """中継サーバーをポーリング → 各イベントを処理 → 処理完了後にACK。
 
+        間隔は営業時間連動（v1.3.3）: 営業時間内=3秒 / 時間外・祝日休業=60秒。
+        毎周期で再計算するため、営業開始後の最初の周期から3秒間隔に自動復帰する
+        （中継Durable Objectの稼働時間を無料枠内に抑えるため）。
         連続エラーは初回 + 20回毎のみログ（Cloud Printer の 10060 対策と同様の抑制）。
         """
         err_streak = 0
+        last_interval = routing.POLL_INTERVAL_OPEN_SEC
         while not stop_event.is_set():
             try:
                 data = relay_client.poll_events(
@@ -1570,7 +1574,21 @@ class LinePrintReceiver:
                 err_streak += 1
                 if err_streak == 1 or err_streak % 20 == 0:
                     self._log_safe(f"中継サーバー接続エラー（{err_streak}回目）: {e}")
-            stop_event.wait(POLL_INTERVAL_SEC)
+            # 営業時間連動の間隔再計算（v1.3.3）。判定失敗時も安全側(3秒)
+            try:
+                interval = routing.poll_interval_seconds(
+                    datetime.now(), self.business_hours,
+                    respond_on_holidays=self.var_holiday_respond.get())
+            except Exception:
+                interval = routing.POLL_INTERVAL_OPEN_SEC
+            if interval != last_interval:
+                if interval >= routing.POLL_INTERVAL_CLOSED_SEC:
+                    self._log_safe(f"営業時間外のため受信確認を{interval}秒間隔にしました"
+                                   "（受信は最大1分程度遅れます）")
+                else:
+                    self._log_safe(f"営業時間になったため受信確認を{interval}秒間隔に戻しました")
+                last_interval = interval
+            stop_event.wait(interval)
         self._log_safe("中継ポーリングを停止しました。")
 
     # -----------------------------------------------------------------------

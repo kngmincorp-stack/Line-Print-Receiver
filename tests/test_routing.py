@@ -1208,5 +1208,63 @@ class TestAutoDelete(unittest.TestCase):
         self.assertEqual(routing.remove_saved_entries(original, [123, None]), original)
 
 
+# ===========================================================================
+# v1.3.3 営業時間連動の適応ポーリング間隔（PI1-PI7）
+# ===========================================================================
+class TestPollInterval(unittest.TestCase):
+
+    def test_PI1_open_hours_3sec(self):
+        """PI1: 営業時間内 → 3秒"""
+        self.assertEqual(routing.poll_interval_seconds(at(MON, 10, 0), DEFAULT_BH), 3)
+
+    def test_PI2_closed_hours_60sec(self):
+        """PI2: 営業時間外（夜間・日曜）→ 60秒"""
+        self.assertEqual(routing.poll_interval_seconds(at(MON, 22, 0), DEFAULT_BH), 60)
+        self.assertEqual(routing.poll_interval_seconds(at(SUN, 10, 0), DEFAULT_BH), 60)
+
+    def test_PI3_boundaries(self):
+        """PI3: 開始ちょうど9:00→3秒 / 終了ちょうど18:00→60秒（is_business_open準拠）"""
+        self.assertEqual(routing.poll_interval_seconds(at(MON, 9, 0, 0), DEFAULT_BH), 3)
+        self.assertEqual(routing.poll_interval_seconds(at(MON, 18, 0, 0), DEFAULT_BH), 60)
+        self.assertEqual(routing.poll_interval_seconds(at(MON, 8, 59), DEFAULT_BH), 60)
+
+    def test_PI4_PI5_holiday_setting(self):
+        """PI4/PI5: 祝日+対応OFF→60秒（営業曜日日中でも）/ 対応ON→3秒"""
+        now = at(MON, 10, 0)  # 固定祝日（fixed_is_holiday）
+        self.assertEqual(routing.poll_interval_seconds(
+            now, DEFAULT_BH, respond_on_holidays=False,
+            is_holiday_fn=fixed_is_holiday), 60)
+        self.assertEqual(routing.poll_interval_seconds(
+            now, DEFAULT_BH, respond_on_holidays=True,
+            is_holiday_fn=fixed_is_holiday), 3)
+
+    def test_PI6_overnight_window(self):
+        """PI6: 日跨ぎ営業（土22:00〜02:00）の深夜1時 → 3秒"""
+        bh = routing.default_business_hours()
+        bh["sat"] = {"open": True, "start": "22:00", "end": "02:00"}
+        self.assertEqual(routing.poll_interval_seconds(at(SUN, 1, 0), bh), 3)
+        self.assertEqual(routing.poll_interval_seconds(at(SUN, 3, 0), bh), 60)
+
+    def test_PI7_broken_config_and_exception_safe(self):
+        """PI7: 破損configはnormalize補正で判定継続 / 判定例外時は3秒（安全側）"""
+        # 破損config → デフォルト(月-土9-18)で判定（月10時=営業内=3秒）
+        for bad in (None, "", 123, [], {"mon": "x"}):
+            self.assertEqual(routing.poll_interval_seconds(at(MON, 10, 0), bad), 3, bad)
+            self.assertEqual(routing.poll_interval_seconds(at(SUN, 10, 0), bad), 60, bad)
+        # 祝日判定関数が例外 → 非祝日扱いで通常判定（既存H4方針）
+        self.assertEqual(routing.poll_interval_seconds(
+            at(MON, 10, 0), DEFAULT_BH, respond_on_holidays=False,
+            is_holiday_fn=raising_is_holiday), 3)
+        # is_business_open 自体が例外を投げた場合 → 3秒（受信を遅らせない安全側）
+        orig = routing.is_business_open
+        try:
+            def _boom(*a, **k):
+                raise RuntimeError("boom")
+            routing.is_business_open = _boom
+            self.assertEqual(routing.poll_interval_seconds(at(MON, 22, 0), DEFAULT_BH), 3)
+        finally:
+            routing.is_business_open = orig
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

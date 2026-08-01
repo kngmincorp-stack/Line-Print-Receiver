@@ -623,6 +623,48 @@ def decide_reply_action(reply_message, now_dt: datetime, event_timestamp_ms,
 
 
 # ---------------------------------------------------------------------------
+# 営業時間連動の適応ポーリング間隔（v1.3.3）
+#
+# 目的: 3秒固定ポーリングだと中継 Durable Object が常駐し続け、無料枠の
+# 稼働時間（13,000 GB-s/日）の約83%を消費する。営業時間外を60秒間隔に
+# するとDOがアイドル退避でき、稼働時間を大幅に低減できる。
+#
+# 【adversarial シナリオ（PI1-PI7）】
+#   PI1. 営業時間内 → 3秒
+#   PI2. 営業時間外（夜間・日曜）→ 60秒
+#   PI3. 境界: 開始ちょうど(9:00)→3秒 / 終了ちょうど(18:00)→60秒
+#        （is_business_open の境界方針に従う）
+#   PI4. 祝日 + 祝日対応OFF → 営業曜日の日中でも 60秒
+#   PI5. 祝日 + 祝日対応ON → 3秒
+#   PI6. 日跨ぎ営業（22:00〜02:00）の深夜1時 → 3秒（窓内）
+#   PI7. business_hours 破損 → normalize でデフォルト補正して判定。
+#        判定関数自体が万一例外を投げた場合は 3秒（安全側 = 受信を遅らせない。
+#        「間隔が延びて画像が届かない」事故の方が枠消費より重大）
+# ---------------------------------------------------------------------------
+
+POLL_INTERVAL_OPEN_SEC = 3     # 営業時間内
+POLL_INTERVAL_CLOSED_SEC = 60  # 営業時間外（夜間・休日の受信は最大約1分遅れ）
+
+
+def poll_interval_seconds(now_dt: datetime, business_hours,
+                          respond_on_holidays=True, is_holiday_fn=None) -> int:
+    """現在時刻に応じたポーリング間隔（秒）を返す純粋関数。
+
+    営業時間内 = 3秒 / 営業時間外（祝日設定含む）= 60秒。
+    判定は既存 is_business_open を再利用（境界・日跨ぎ・祝日の方針も同一）。
+    例外時は 3秒（安全側 → PI7）。
+    """
+    try:
+        if is_business_open(now_dt, business_hours,
+                            respond_on_holidays=respond_on_holidays,
+                            is_holiday_fn=is_holiday_fn):
+            return POLL_INTERVAL_OPEN_SEC
+        return POLL_INTERVAL_CLOSED_SEC
+    except Exception:
+        return POLL_INTERVAL_OPEN_SEC
+
+
+# ---------------------------------------------------------------------------
 # 返信クールダウン（v1.3.1）
 # 患者は複数枚送信が常態のため、同一相手へ一度返信したら一定時間は
 # 返信を送らない（保存・印刷は全枚数実行）。
