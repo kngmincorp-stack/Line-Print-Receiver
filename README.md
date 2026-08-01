@@ -121,7 +121,8 @@ LINE Official Account Manager の応答設定で「チャット」がONの場合
 
 ## 中継サーバー（relay/）の運用
 
-- Worker名 `line-print-relay` / KVネームスペース `EVENTS`（TTL 24h）
+- Worker名 `line-print-relay` / ストレージ: Durable Object（SQLite、単一インスタンス）
+  イベント24時間・診断1時間で自動掃除。強整合（受信直後のポーリングで即時取得）
 - 中継対象イベント: message（画像・テキスト等）/ follow / unfollow
 - デプロイ: `relay\deploy.bat`（wranglerが日本語パスでクラッシュするため
   `D:\temp\line-print-relay` へコピーしてから `npx wrangler deploy` を実行）
