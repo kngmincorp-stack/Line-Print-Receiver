@@ -103,6 +103,8 @@ class RoutingDecision:
     # v1.3.0 アカウント毎プリンター:
     printer_name: str = ""       # 解決済み（個別→全体）。"" = OSデフォルト（printing側）
     print_enabled: bool = True   # アカウント個別の印刷ON/OFF（未登録は常にTrue）
+    # v1.5.0 アカウント毎の2台目プリンター（個別設定のみ。全体へのフォールバック無し）:
+    printer_name_2: str = ""     # "" = 2台目なし
 
 
 @dataclass(frozen=True)
@@ -117,6 +119,7 @@ class PipelinePlan:
     do_print: bool               # 印刷工程を実行するか
     printer_name: str            # "" = OS デフォルトプリンター
     reply_message: Optional[str] # None = 返信工程スキップ
+    printer_name_2: str = ""     # v1.5.0: 2台目プリンター（"" = なし）。各プリンターに copies 部ずつ
 
 
 # ---------------------------------------------------------------------------
@@ -385,6 +388,7 @@ def resolve_routing(user_id, accounts,
         copies = normalize_copies(account.get("copies"), fallback=default_copies)
         reply = resolve_reply(account.get("reply_message"))  # → A10
         acc_printer = _clean_text(account.get("printer_name"))  # 非文字列→"" → E8
+        acc_printer_2 = _clean_text(account.get("printer_name_2"))  # v1.5.0（個別のみ）
         return RoutingDecision(
             user_id=uid,
             is_registered=True,
@@ -394,6 +398,7 @@ def resolve_routing(user_id, accounts,
             reply_message=reply,
             printer_name=acc_printer or default_printer,  # → E6, E7
             print_enabled=coerce_bool(account.get("print_enabled"), default=True),  # → E9
+            printer_name_2=acc_printer_2,
         )
 
     return RoutingDecision(
@@ -435,7 +440,48 @@ def plan_pipeline(decision: RoutingDecision,
         do_print=bool(print_enabled) and coerce_bool(decision.print_enabled, default=True),
         printer_name=decision.printer_name or _clean_text(printer_name),
         reply_message=decision.reply_message,
+        printer_name_2=_clean_text(getattr(decision, "printer_name_2", "")),
     )
+
+
+def build_print_targets(primary, secondary="", os_default_name=""):
+    """印刷先プリンターの重複排除済みリスト（v1.5.0 複数プリンター印刷）。
+
+    - primary:   1台目。"" = OSデフォルトプリンター（printing 側でフォールバック）
+    - secondary: 2台目。"" = なし（OSデフォルト扱いにはしない = 二重印刷防止）
+    - os_default_name: 呼び出し側が取得した OS デフォルトプリンター名（不明なら ""）。
+      1台目が ""（OSデフォルト）で 2台目に同じ実機が選ばれていた場合の重複を検出する
+
+    戻り値は印刷順の名前リスト（"" を含み得る）。同一プリンター（大小無視）は1回のみ。
+    ここでプリンターの存在確認はしない（存在しなければ印刷時 PrintError → ログのみ）。
+
+    【adversarial シナリオ】
+      過剰マッチ系（同じ紙が2枚出てはいけない）:
+        P1. 1台目と2台目が同名 → 1回のみ
+        P2. 大小・前後空白のみ違う同名 → 1回のみ
+        P3. 1台目 ""（OSデフォルト）+ 2台目 = OSデフォルトの実名 → 1回のみ（"" を保持）
+        P4. 2台目 "" は「なし」であり OSデフォルトへの追加印刷にならない
+        P5. 2台目が非文字列（None/数値）→ なし扱いで例外なし
+      過小マッチ系（設定した2台目が黙って欠落してはいけない）:
+        P6. 1台目 "A" + 2台目 "B" → ["A", "B"] の順
+        P7. 1台目 ""（OSデフォルト）+ 2台目 "B"（OSデフォルト名不明）→ ["", "B"]
+        P8. 1台目 "A" + 2台目 = OSデフォルト名（1台目とは別機）→ ["A", 既定名]
+        P9. OSデフォルト名が取得不能("")でも 1台目 "" と 2台目 "B" が同一視されない
+        P10. 1台目 "A"、2台目 "a " → 1回のみ（P2 と同じ根拠、順序は1台目）
+    """
+    targets = []
+    seen = set()
+    os_default = _clean_text(os_default_name).casefold()
+    first = _clean_text(primary)
+    seen.add(first.casefold() if first else os_default)  # "" は OS 既定名で代表（P3/P9）
+    targets.append(first)
+    second = _clean_text(secondary)
+    if second:  # "" = なし → P4
+        key = second.casefold()
+        if key not in seen:  # P1/P2/P3/P10
+            seen.add(key)
+            targets.append(second)
+    return targets
 
 
 # ---------------------------------------------------------------------------
@@ -926,6 +972,253 @@ def remove_saved_entries(saved_files, paths) -> dict:
     targets = {_os.path.normcase(p) for p in paths if isinstance(p, str)}
     return {k: v for k, v in base.items()
             if not (isinstance(k, str) and _os.path.normcase(k) in targets)}
+
+
+# ---------------------------------------------------------------------------
+# 複数枚画像→1つのPDF統合（v1.4.0）
+#
+# 同一送信者（userId）から短時間に複数枚届いた画像を、受信順=ページ順の
+# 1つのPDFへ統合する。グルーピングのキーは userId のみ（登録名ではない。
+# 別userIdの同姓同名を誤統合すると医療事故リスクのため）。
+#
+# 設計（安全側の構え）:
+#   - 画像は現行どおり受信毎に即保存・即印刷（このモジュールは関与しない）
+#   - まとめ窓: 最後の画像受信から N 秒経過で確定（新着毎にタイマーリセット）
+#   - グループ状態はメモリ内のみ（再起動で消えても画像は保存済み。
+#     PDF化されないだけで、データロス経路を作らない）
+#   - 確定処理はグループを辞書から原子的に取り出してから実行する（app側契約）。
+#     取り出し後に同一userIdから新着が来ても「新グループ」になるため、
+#     取りこぼし・二重統合が起きない（→ M1 レース）
+#
+# 【adversarial シナリオ（M1-M14）】
+#   過剰統合系（統合すべきでないのに統合されるケースの防止）:
+#     M1. 確定処理中に同一userIdから新着（レース）→ 確定側は取り出し済み
+#         スナップショットのみを統合。新着は新グループ（二重統合・混入なし）
+#     M2. 別userIdの interleave（A,B,Aの順）→ Aは2枚グループ、Bは単独。
+#         Bの受信でAのタイマーはリセットされない（userId毎に独立）
+#     M3. userId 空（グループ発言等で source.userId 欠落）→ グループ登録
+#         しない（送信者を特定できない画像を誤って束ねない）
+#     M4. 同一パスの二重登録（万一の再入）→ 1回だけ記録（同じ画像が
+#         2ページになる事故防止）
+#     M5. 窓境界: 経過が N 秒未満なら確定しない（N-1秒で新着が来れば
+#         タイマーリセットで同一グループに入る = 早すぎる分割をしない）
+#   過小統合/欠落系（統合すべきなのに分離・停止するケースの防止）:
+#     M6. 窓境界: ちょうど N 秒経過で確定（>= 判定。永久に確定しない
+#         「未満のみ」判定にしない）
+#     M7. last_received が壊れている（非数値）→ 即確定側へ流す
+#         （判定不能グループが永久滞留して統合されない事故防止。
+#           画像は保存済みなので確定側で安全に処理できる）
+#     M8. groups 全体が非dict / エントリが非dict → 例外なしで無視
+#         （メモリ内状態の破損でポーリングスレッドを死なせない）
+#     M9. 時計を戻された（経過が負）→ 確定しない（keep）。次の受信で
+#         last_received が更新されれば正常軌道へ復帰。アプリ再起動でも解消
+#     M10. 待ち秒数の config 不正値（範囲外・非数値・bool）→ 120 に正規化
+#          （不正値で窓が 0秒/無限になり全画像が単独/永久保留になる事故防止）
+#     M11. 1枚だけのグループも確定対象に含める（app側が2枚未満は
+#          「現行どおり画像のまま」と判断。グループの掃除は確実に行う）
+#   命名系:
+#     M12. PDF名は1枚目のファイル名（現行命名規則）を踏襲し「_全N枚.pdf」を
+#          付与（1枚目の msg_id 由来の一意性を引き継ぐ）
+#     M13. 拡張子が無い/想定外のパスでも例外なし
+#     M14. 出力先の衝突は app/pdf_merge 側の連番回避（_2, _3…）で解決
+#   バックログ分割系（v1.4.0 レビュー反映）:
+#     M15. PC停止（休業等）を挟んだバックログ一括処理では、実受信（登録時刻）が
+#          数秒差でも「LINEイベントの送信時刻」が大きく離れていることがある。
+#          イベント時刻差がまとめ待ち秒数を「超える」場合は既存グループを
+#          即確定して新グループを開始（数日離れた別処方箋を1つのPDFに混合しない）
+#     M16. イベント timestamp 欠損・破損（新着側/既存側とも）→ 分割しない
+#          （現行挙動 = 登録時刻基準の窓判定のみにフォールバック）
+#     M17. 境界: イベント時刻差がちょうど待ち秒数 → 分割しない（「超える」のみ。
+#          通常運転の窓判定と競合して過剰分割しない）/ 負の差（順序逆転）も分割しない
+#   拡張子フィルタ系（v1.4.0 レビュー反映）:
+#     M18. まとめ対象は .jpg/.jpeg/.png のみ（大文字小文字無視）。
+#          .gif/.webp 等はPDF化で1フレーム目以外が失われるため対象外 =
+#          現行どおり画像のまま残す（データロス経路を作らない）
+# ---------------------------------------------------------------------------
+
+MERGEABLE_IMAGE_EXTS = (".jpg", ".jpeg", ".png")
+
+MERGE_WAIT_DEFAULT_SEC = 120
+MERGE_WAIT_MIN_SEC = 10
+MERGE_WAIT_MAX_SEC = 600
+
+
+def normalize_merge_wait_seconds(value, fallback=MERGE_WAIT_DEFAULT_SEC) -> int:
+    """まとめ待ち秒数を 10〜600 に正規化。非数値・bool は fallback（→ M10）。
+
+    範囲外は最寄りの境界へクランプ（10未満→10 / 600超→600）。
+    fallback も不正なら 120。
+    """
+    if isinstance(value, bool):
+        value = None
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        try:
+            n = int(fallback)
+        except (TypeError, ValueError):
+            return MERGE_WAIT_DEFAULT_SEC
+    if n < MERGE_WAIT_MIN_SEC:
+        return MERGE_WAIT_MIN_SEC
+    if n > MERGE_WAIT_MAX_SEC:
+        return MERGE_WAIT_MAX_SEC
+    return n
+
+
+def is_mergeable_image(path) -> bool:
+    """PDFまとめの対象拡張子か（→ M18）。
+
+    .jpg/.jpeg/.png のみ True（大文字小文字無視）。.gif/.webp 等の
+    複数フレームを持ち得る形式はPDF化で残フレームが失われるため対象外
+    （= 現行どおり画像のまま残す）。非文字列・拡張子なしは False。
+    """
+    if not isinstance(path, str):
+        return False
+    _stem, ext = _os.path.splitext(path)
+    return ext.lower() in MERGEABLE_IMAGE_EXTS
+
+
+def _sanitize_merge_groups(groups) -> dict:
+    """まとめ窓グループの防御的コピー（破損エントリは棄却 → M8）。"""
+    base = {}
+    if isinstance(groups, dict):
+        for k, v in groups.items():
+            if isinstance(k, str) and isinstance(v, dict):
+                base[k] = {"paths": list(v.get("paths") or []),
+                           "last_received": v.get("last_received"),
+                           "last_event_ts": v.get("last_event_ts")}
+    return base
+
+
+def _event_ts_seconds(event_ts_ms):
+    """LINEイベント timestamp(ms) を秒(float)へ。欠損・破損・bool は None。"""
+    if isinstance(event_ts_ms, bool):
+        return None
+    try:
+        return float(event_ts_ms) / 1000.0
+    except (TypeError, ValueError):
+        return None
+
+
+def add_to_merge_group(groups, user_id, saved_path, ts_epoch,
+                       event_ts_ms=None) -> dict:
+    """まとめ窓グループ {userId: {"paths": [...], "last_received": ts,
+    "last_event_ts": sec|None}} を非破壊で更新した新しい辞書を返す。
+
+    - paths は受信順=ページ順（append のみ）
+    - 新着毎に last_received（登録時刻）を更新（タイマーリセット）
+    - last_event_ts はLINEイベントの送信時刻（秒）。バックログ分割判定
+      （split_backlog_group → M15）に使う。欠損・破損は None（→ M16）
+    - userId 空 → 変更なし（→ M3）/ path 非文字列・空 → 変更なし
+    - 同一パスの二重登録は1回だけ記録（→ M4）
+    - ts 非数値 → 変更なし / groups 破損でも例外なし（→ M8）
+    """
+    base = _sanitize_merge_groups(groups)
+    uid = normalize_user_id(user_id)
+    if not uid or not isinstance(saved_path, str) or not saved_path.strip():
+        return base
+    try:
+        ts = float(ts_epoch)
+    except (TypeError, ValueError):
+        return base
+    group = base.get(uid) or {"paths": []}
+    paths = [p for p in group.get("paths", []) if isinstance(p, str)]
+    if saved_path not in paths:  # → M4
+        paths.append(saved_path)
+    base[uid] = {"paths": paths, "last_received": ts,
+                 "last_event_ts": _event_ts_seconds(event_ts_ms)}
+    return base
+
+
+def split_backlog_group(groups, user_id, event_ts_ms, wait_seconds) -> tuple:
+    """バックログ分割判定（→ M15-M17）: 新着画像のイベント送信時刻が既存
+    グループの最終イベント時刻から「まとめ待ち秒数」を超えて離れている場合、
+    既存グループを取り出して返す（呼び出し側が即確定する）。
+
+    PC停止（休業・夜間）明けのバックログ一括処理では、登録時刻（time.time()）が
+    数秒差でも送信は数時間〜数日離れていることがあり、登録時刻の窓判定だけでは
+    別回の処方箋が1つのPDFに混合されるため。
+
+    Returns:
+        (new_groups, split_group_or_None)
+        split あり: new_groups から該当userIdのグループを除去した辞書 + そのグループ
+        split なし: (防御的コピー, None)
+
+    - 分割は「超える」のみ（ちょうど待ち秒数差・負の差は分割しない → M17）
+    - 新着側/既存側いずれかの timestamp 欠損・破損 → 分割しない
+      （登録時刻基準の現行窓判定にフォールバック → M16）
+    - userId 空・グループ不在・groups 破損でも例外なし（→ M8）
+    """
+    base = _sanitize_merge_groups(groups)
+    uid = normalize_user_id(user_id)
+    group = base.get(uid)
+    if not uid or not isinstance(group, dict):
+        return base, None
+    new_ts = _event_ts_seconds(event_ts_ms)
+    if new_ts is None:
+        return base, None  # → M16
+    try:
+        prev_ts = float(group.get("last_event_ts"))
+    except (TypeError, ValueError):
+        return base, None  # → M16
+    if new_ts - prev_ts > normalize_merge_wait_seconds(wait_seconds):
+        del base[uid]
+        return base, group  # → M15
+    return base, None       # → M17
+
+
+def select_groups_to_finalize(groups, now_epoch, wait_seconds) -> tuple:
+    """確定すべきグループを選定する（非破壊）。
+
+    Returns:
+        (due, keep)
+        due:  [(user_id, group_dict)] 最後の受信から wait_seconds 以上経過
+              （ちょうど経過も確定 → M6）。last_received 不正も確定側（→ M7）
+        keep: {userId: group} 窓が開いたまま（経過 < wait / 負の経過 → M9）
+
+    呼び出し側（app）はロック内で keep を新しい状態として差し替えてから
+    due を処理すること（レース防止 → M1）。
+    """
+    due, keep = [], {}
+    if not isinstance(groups, dict):
+        return due, keep
+    try:
+        now = float(now_epoch)
+    except (TypeError, ValueError):
+        return due, {k: v for k, v in groups.items()
+                     if isinstance(k, str) and isinstance(v, dict)}
+    wait = normalize_merge_wait_seconds(wait_seconds)
+    for uid, group in groups.items():
+        if not isinstance(uid, str) or not isinstance(group, dict):
+            continue  # 破損エントリは棄却（→ M8。画像自体は保存済み）
+        try:
+            last = float(group.get("last_received"))
+        except (TypeError, ValueError):
+            due.append((uid, group))  # 判定不能 → 滞留させず確定側へ（→ M7）
+            continue
+        elapsed = now - last
+        if elapsed >= wait:
+            due.append((uid, group))  # → M6
+        else:
+            keep[uid] = group         # 負の経過も keep（→ M9）
+    return due, keep
+
+
+def build_pdf_filename(first_image_path, count) -> str:
+    """統合PDFのファイル名を決定する（→ M12, M13）。
+
+    1枚目の保存ファイル名（現行命名規則 LINE_名前_日時_msgid.ext）の
+    拡張子を除いた部分に「_全N枚.pdf」を付与する。
+    例: LINE_田中_20260803_120000_abcd1234.jpg + 3枚
+        → LINE_田中_20260803_120000_abcd1234_全3枚.pdf
+    """
+    base = _os.path.basename(first_image_path) \
+        if isinstance(first_image_path, str) else ""
+    stem, _ext = _os.path.splitext(base)
+    if not stem:
+        stem = "LINE_merged"
+    n = normalize_copies(count)  # 1未満・非数値→1（表示用の防御）
+    return f"{stem}_全{n}枚.pdf"
 
 
 # ---------------------------------------------------------------------------

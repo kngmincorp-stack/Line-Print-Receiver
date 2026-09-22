@@ -14,10 +14,10 @@ a = Analysis(
     binaries=[],
     datas=[('VERSION', '.')],
     hiddenimports=[
-        'routing', 'printing', 'relay_client',
+        'routing', 'printing', 'pdf_merge', 'relay_client',
         'jpholiday',
         'win32print', 'win32ui', 'win32con', 'win32gui',
-        'PIL', 'PIL.Image', 'PIL.ImageWin', 'PIL.ImageDraw',
+        'PIL', 'PIL.Image', 'PIL.ImageWin', 'PIL.ImageDraw', 'PIL.ImageOps',
         'pystray', 'pystray._win32', 'pystray._base', 'pystray._util',
         'pystray._util.win32',
         'certifi',

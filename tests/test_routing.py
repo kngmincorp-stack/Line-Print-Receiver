@@ -1266,5 +1266,78 @@ class TestPollInterval(unittest.TestCase):
             routing.is_business_open = orig
 
 
+# ===========================================================================
+# v1.5.0 アカウント毎の2台目プリンター（P1-P10 + 解決経路）
+# ===========================================================================
+class TestSecondPrinter(unittest.TestCase):
+
+    def test_second_printer_resolved_from_account_only(self):
+        """2台目は個別設定のみ。未登録者・未設定者には付かない（全体へのフォールバック無し）"""
+        accounts = [
+            {"user_id": "U1", "printer_name": "A", "printer_name_2": "B"},
+            {"user_id": "U2", "printer_name": "", "printer_name_2": " B "},
+            {"user_id": "U3", "printer_name": "A"},                     # キー無し
+            {"user_id": "U4", "printer_name": "A", "printer_name_2": None},
+            {"user_id": "U5", "printer_name": "A", "printer_name_2": 123},
+        ]
+        d1 = routing.resolve_routing("U1", accounts, default_printer_name="G")
+        self.assertEqual((d1.printer_name, d1.printer_name_2), ("A", "B"))
+        d2 = routing.resolve_routing("U2", accounts, default_printer_name="G")
+        self.assertEqual((d2.printer_name, d2.printer_name_2), ("G", "B"))  # 1台目のみ全体へ
+        for uid in ("U3", "U4", "U5"):
+            d = routing.resolve_routing(uid, accounts, default_printer_name="G")
+            self.assertEqual(d.printer_name_2, "", uid)
+        dx = routing.resolve_routing("Uunknown", accounts, default_printer_name="G")
+        self.assertEqual((dx.printer_name, dx.printer_name_2), ("G", ""))
+
+    def test_plan_pipeline_carries_second_printer(self):
+        accounts = [{"user_id": "U1", "printer_name": "", "printer_name_2": "B"}]
+        d = routing.resolve_routing("U1", accounts, default_printer_name="")
+        plan = routing.plan_pipeline(d, print_enabled=True, printer_name="G-old")
+        self.assertEqual(plan.printer_name, "G-old")   # E5 旧経路は維持
+        self.assertEqual(plan.printer_name_2, "B")
+        # 全体OFF/個別OFFでは do_print False（2台目があっても印刷しない）
+        plan_off = routing.plan_pipeline(d, print_enabled=False)
+        self.assertFalse(plan_off.do_print)
+        d_off = routing.resolve_routing(
+            "U1", [{"user_id": "U1", "printer_name_2": "B", "print_enabled": False}])
+        self.assertFalse(routing.plan_pipeline(d_off, print_enabled=True).do_print)
+
+    # --- build_print_targets: 過剰マッチ系（同じ紙が2枚出ない） ---
+    def test_P1_same_name_once(self):
+        self.assertEqual(routing.build_print_targets("A", "A"), ["A"])
+
+    def test_P2_P10_case_and_space_insensitive(self):
+        self.assertEqual(routing.build_print_targets("Brother ABC", " brother abc "), ["Brother ABC"])
+        self.assertEqual(routing.build_print_targets("A", "a "), ["A"])
+
+    def test_P3_os_default_and_its_real_name_once(self):
+        self.assertEqual(routing.build_print_targets("", "Brother X", os_default_name="Brother X"), [""])
+        self.assertEqual(routing.build_print_targets("", "brother x", os_default_name="Brother X "), [""])
+
+    def test_P4_empty_second_is_none_not_os_default(self):
+        self.assertEqual(routing.build_print_targets("A", ""), ["A"])
+        self.assertEqual(routing.build_print_targets("", ""), [""])
+        self.assertEqual(routing.build_print_targets("", "", os_default_name="Brother X"), [""])
+
+    def test_P5_non_string_second_no_exception(self):
+        for bad in (None, 123, ["x"], {}):
+            self.assertEqual(routing.build_print_targets("A", bad), ["A"])
+        self.assertEqual(routing.build_print_targets(None, None), [""])
+
+    # --- 過小マッチ系（設定した2台目が欠落しない） ---
+    def test_P6_two_distinct_in_order(self):
+        self.assertEqual(routing.build_print_targets("A", "B"), ["A", "B"])
+        self.assertEqual(routing.build_print_targets("B", "A"), ["B", "A"])
+
+    def test_P7_P9_os_default_plus_named_when_default_unknown(self):
+        self.assertEqual(routing.build_print_targets("", "B"), ["", "B"])
+        self.assertEqual(routing.build_print_targets("", "B", os_default_name=""), ["", "B"])
+
+    def test_P8_named_first_plus_os_default_real_name(self):
+        self.assertEqual(routing.build_print_targets("A", "Brother X", os_default_name="Brother X"),
+                         ["A", "Brother X"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

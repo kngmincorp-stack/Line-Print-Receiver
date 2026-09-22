@@ -150,6 +150,8 @@ class TestFlowOrder(unittest.TestCase):
         self.m = _app_module
         self.tmpdir = _tf.mkdtemp(prefix="lineprint_flowtest_")
         self.app = self.m.LinePrintReceiver(autostart=True)
+        self.app.app_dir = self.tmpdir                # saved_files.json をtmpへ（登録アカウント経路）
+        self.app._saved_files = {}                    # 実app_dirの記録を持ち込まない
         self.app._save_config = lambda: None          # config.json を作らない
         self.app._get_display_name = lambda uid: "テスト患者"
         self.app._record_sender = lambda uid, name: None
@@ -159,6 +161,7 @@ class TestFlowOrder(unittest.TestCase):
         self.app.var_default_folder.set(self.tmpdir)
         self.app.var_print_enabled.set(True)
         self.events = []
+        self.printed = []   # v1.5.0: (printer, copies) の呼び出し記録
 
         # 保存呼び出しを記録しつつ実保存
         orig_save = self.app._save_image
@@ -174,6 +177,7 @@ class TestFlowOrder(unittest.TestCase):
         self._print_stub = types.SimpleNamespace(
             PrintError=real_print_error,
             list_printers=lambda: [],
+            get_default_printer=lambda: "OS-DEFAULT",
             print_image_color=self._fake_print_ok,
         )
         self.m.printing = self._print_stub
@@ -190,6 +194,7 @@ class TestFlowOrder(unittest.TestCase):
     def _fake_print_ok(self, path, printer, copies):
         assert os.path.isfile(path), "印刷時点で画像ファイルが存在しない"
         self.events.append("print")
+        self.printed.append((printer, copies))
 
     def _fake_print_fail(self, path, printer, copies):
         self.events.append("print")
@@ -226,6 +231,44 @@ class TestFlowOrder(unittest.TestCase):
         self.assertEqual(len(self._saved_files()), 1)  # 画像は消失していない
         self.app.root.update()  # _log_safe は after(0) 経由 → イベント処理後に検証
         self.assertIn("印刷失敗", self.app.log_text.get("1.0", "end"))
+
+    def test_two_printers_each_get_copies(self):
+        """v1.5.0: 2台目プリンター設定時は各プリンターへ部数分ずつ印刷し、保存は1回"""
+        self.app.accounts = [{"user_id": "Uflowtest", "display_name": "二台印刷",
+                              "copies": 1, "printer_name": "PR-A", "printer_name_2": "PR-B"}]
+        status = self.app._dispatch_event(self._image_event("FLOW004"))
+        self.assertEqual(status, "done")
+        self.assertEqual(self.printed, [("PR-A", 1), ("PR-B", 1)])
+        self.assertEqual(self.events.count("save"), 1)
+        self.assertEqual(len(self._saved_files()), 1)
+
+    def test_two_printers_dedupe_os_default(self):
+        """1台目=全体未設定(OSデフォルト) と 2台目=OSデフォルトの実名 は1回のみ印刷"""
+        self.app.var_printer.set("")
+        self.app.accounts = [{"user_id": "Uflowtest", "display_name": "重複",
+                              "copies": 2, "printer_name": "", "printer_name_2": "os-default"}]
+        status = self.app._dispatch_event(self._image_event("FLOW005"))
+        self.assertEqual(status, "done")
+        self.assertEqual(self.printed, [("", 2)])
+
+    def test_first_printer_failure_still_prints_second_and_saves(self):
+        """1台目が PrintError でも 2台目の印刷と保存は実行される"""
+        def fail_first(path, printer, copies):
+            self.events.append("print")
+            self.printed.append((printer, copies))
+            if printer == "PR-A":
+                raise self._print_stub.PrintError("模擬: PR-A 撤去")
+        self._print_stub.print_image_color = fail_first
+        self.app.accounts = [{"user_id": "Uflowtest", "display_name": "片方故障",
+                              "copies": 1, "printer_name": "PR-A", "printer_name_2": "PR-B"}]
+        status = self.app._dispatch_event(self._image_event("FLOW006"))
+        self.assertEqual(status, "done")
+        self.assertEqual(self.printed, [("PR-A", 1), ("PR-B", 1)])
+        self.assertEqual(len(self._saved_files()), 1)
+        self.app.root.update()
+        log = self.app.log_text.get("1.0", "end")
+        self.assertIn("印刷失敗 [1/2]", log)
+        self.assertIn("印刷完了 [2/2]", log)
 
     def test_download_failure_aborts_all(self):
         """DL失敗時のみ全工程中止（従来どおり retry）。印刷・保存は実行されない"""

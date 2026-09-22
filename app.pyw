@@ -32,6 +32,7 @@ from tkinter import ttk, filedialog, scrolledtext, messagebox
 
 import routing
 import printing
+import pdf_merge
 import relay_client
 
 try:
@@ -48,7 +49,9 @@ PENDING_FILE = "pending_replies.json"  # 営業時間外の保留返信キュー
 REPLY_HISTORY_FILE = "reply_history.json"  # 送信者毎の最終返信時刻（クールダウン用・永続化）
 SAVED_FILES_FILE = "saved_files.json"      # 保存ファイル記録（1日後自動削除用・永続化）
 AUTO_DELETE_CHECK_INTERVAL_MS = 60 * 60 * 1000  # 自動削除チェック間隔（1時間）
+MERGE_CHECK_INTERVAL_MS = 5 * 1000              # PDFまとめ窓の確定チェック間隔（v1.4.0）
 GLOBAL_PRINTER_LABEL = "（全体設定に従う）"  # アカウント毎プリンターの既定選択肢
+NO_PRINTER_LABEL = "（なし）"                # v1.5.0: 2台目プリンターの既定選択肢
 PENDING_FLUSH_INTERVAL_MS = 60 * 1000  # 保留返信のフラッシュ間隔（1分）
 FOLLOWERS_FETCH_CAP = 500              # 友だち一覧の表示名解決の上限（レート配慮）
 VERSION_FILE = "VERSION"
@@ -214,6 +217,9 @@ class AccountDialog(tk.Toplevel):
         # v1.3.0: アカウント毎プリンター（非文字列でも落ちないよう安全にパース）
         raw_printer = acc.get("printer_name")
         self._printer_initial = raw_printer.strip() if isinstance(raw_printer, str) else ""
+        # v1.5.0: 2台目プリンター（同じ画像を各プリンターに部数分ずつ印刷）
+        raw_printer_2 = acc.get("printer_name_2")
+        self._printer_2_initial = raw_printer_2.strip() if isinstance(raw_printer_2, str) else ""
         self.var_print_enabled = tk.BooleanVar(
             value=routing.coerce_bool(acc.get("print_enabled"), default=True))
         # v1.3.2: 保存から1日後の自動削除（デフォルトOFF）
@@ -315,7 +321,7 @@ class AccountDialog(tk.Toplevel):
         frm3 = ttk.LabelFrame(self, text="印刷")
         frm3.pack(fill="x", padx=10, pady=4)
 
-        ttk.Label(frm3, text="プリンター:").grid(row=0, column=0, sticky="e", **pad)
+        ttk.Label(frm3, text="プリンター1:").grid(row=0, column=0, sticky="e", **pad)
         printers = printing.list_printers()
         values = [GLOBAL_PRINTER_LABEL] + printers
         # 保存済みのプリンターが現在の一覧に無い場合（入替後等）も選択状態を保てるよう追加
@@ -325,9 +331,20 @@ class AccountDialog(tk.Toplevel):
         self.combo_acc_printer.grid(row=0, column=1, sticky="ew", **pad)
         self.combo_acc_printer.set(self._printer_initial or GLOBAL_PRINTER_LABEL)
 
+        # v1.5.0: 2台目プリンター（「（なし）」= 1台のみ。同じ画像を各プリンターに部数分ずつ印刷）
+        ttk.Label(frm3, text="プリンター2:").grid(row=1, column=0, sticky="e", **pad)
+        values_2 = [NO_PRINTER_LABEL] + printers
+        if self._printer_2_initial and self._printer_2_initial not in printers:
+            values_2.append(self._printer_2_initial)
+        self.combo_acc_printer_2 = ttk.Combobox(frm3, values=values_2, state="readonly", width=38)
+        self.combo_acc_printer_2.grid(row=1, column=1, sticky="ew", **pad)
+        self.combo_acc_printer_2.set(self._printer_2_initial or NO_PRINTER_LABEL)
+        ttk.Label(frm3, text="※ プリンター2を選ぶと、同じ画像を両方のプリンターから部数分ずつ印刷します",
+                  foreground="gray").grid(row=2, column=1, sticky="w", padx=6, pady=(0, 2))
+
         ttk.Checkbutton(frm3, text="印刷する（OFF = 保存・返信のみ）",
                         variable=self.var_print_enabled).grid(
-            row=1, column=1, sticky="w", **pad)
+            row=3, column=1, sticky="w", **pad)
         frm3.columnconfigure(1, weight=1)
 
         bf = ttk.Frame(self)
@@ -502,6 +519,9 @@ class AccountDialog(tk.Toplevel):
         printer = self.combo_acc_printer.get().strip()
         if printer == GLOBAL_PRINTER_LABEL:
             printer = ""  # 空 = 全体設定のプリンターにフォールバック
+        printer_2 = self.combo_acc_printer_2.get().strip()
+        if printer_2 == NO_PRINTER_LABEL:
+            printer_2 = ""  # 空 = 2台目なし
         self.result = {
             "user_id": uid,
             "display_name": name,
@@ -509,6 +529,7 @@ class AccountDialog(tk.Toplevel):
             "save_folder": self.var_save_folder.get().strip(),
             "reply_message": self.txt_reply.get("1.0", "end-1c"),
             "printer_name": printer,
+            "printer_name_2": printer_2,
             "print_enabled": bool(self.var_print_enabled.get()),
             "auto_delete_1day": bool(self.var_auto_delete.get()),
         }
@@ -582,6 +603,11 @@ class LinePrintReceiver:
         self._saved_files = self._load_saved_files()
         self._auto_delete_running = False
 
+        # 複数枚画像→PDF統合（v1.4.0）: userId -> {paths, last_received}
+        # メモリ内のみ（再起動で消えても画像は保存済み。PDF化されないだけ）
+        self._merge_lock = threading.Lock()
+        self._merge_groups = {}
+
         # データ
         self.accounts: list = []          # 登録アカウント（dictのリスト）
         self.known_senders: dict = {}     # 受信履歴 userId -> {display_name, last_received}
@@ -605,6 +631,9 @@ class LinePrintReceiver:
         self.var_holiday_respond = tk.BooleanVar(value=False)  # 祝日も対応（応答）する
         self.var_cooldown_min = tk.IntVar(value=routing.REPLY_COOLDOWN_DEFAULT_MIN)
         self.var_auto_mark_read = tk.BooleanVar(value=True)    # 自動既読（v1.3.2）
+        # 複数枚画像→PDF統合（v1.4.0。デフォルトON）
+        self.var_merge_pdf = tk.BooleanVar(value=True)
+        self.var_merge_wait = tk.IntVar(value=routing.MERGE_WAIT_DEFAULT_SEC)
         self._default_reply_text = ""
 
         # 自動既読のエラー抑制（v1.3.2）
@@ -784,6 +813,28 @@ class LinePrintReceiver:
         frm.columnconfigure(1, weight=1)
         self._reload_printers(initial=True)
 
+        # v1.4.0: 複数枚画像のPDFまとめ（全アカウント共通）
+        frm_pdf = ttk.LabelFrame(tab, text="複数枚画像のPDFまとめ")
+        frm_pdf.pack(fill="x", padx=8, pady=4)
+
+        ttk.Checkbutton(frm_pdf, text="同じ送信者の複数枚画像を1つのPDFにまとめる",
+                        variable=self.var_merge_pdf).grid(
+            row=0, column=0, columnspan=3, sticky="w", padx=6, pady=(4, 2))
+
+        ttk.Label(frm_pdf, text="まとめ待ち時間:").grid(
+            row=1, column=0, sticky="e", padx=6, pady=(0, 4))
+        ttk.Spinbox(frm_pdf, from_=routing.MERGE_WAIT_MIN_SEC,
+                    to=routing.MERGE_WAIT_MAX_SEC, increment=10,
+                    textvariable=self.var_merge_wait, width=6).grid(
+            row=1, column=1, sticky="w", padx=2, pady=(0, 4))
+        ttk.Label(frm_pdf, text="秒（最後の受信からこの時間で確定。10〜600秒）",
+                  foreground="gray").grid(row=1, column=2, sticky="w", padx=4, pady=(0, 4))
+        ttk.Label(frm_pdf, text="※ 画像は受信毎に即印刷・即保存され、待ち時間の経過後に"
+                                "2枚以上あればPDFへまとめます（1枚のみは画像のまま）。",
+                  foreground="gray", justify="left").grid(
+            row=2, column=0, columnspan=3, sticky="w", padx=6, pady=(0, 4))
+        frm_pdf.columnconfigure(2, weight=1)
+
         ttk.Label(tab, text="処理の流れ: 画像受信 → カラー印刷 → 保存先フォルダへ保存 → 自動返信\n"
                             "（印刷に失敗しても保存は必ず実行されます）",
                   foreground="gray", justify="left").pack(padx=10, pady=(2, 0), anchor="w")
@@ -924,10 +975,14 @@ class LinePrintReceiver:
             reply = (acc.get("reply_message") or "").strip()
             raw_printer = acc.get("printer_name")
             printer = raw_printer.strip() if isinstance(raw_printer, str) else ""
+            raw_printer_2 = acc.get("printer_name_2")
+            printer_2 = raw_printer_2.strip() if isinstance(raw_printer_2, str) else ""
             if not routing.coerce_bool(acc.get("print_enabled"), default=True):
                 printer_disp = "印刷しない"
             else:
                 printer_disp = printer or "(全体)"
+                if printer_2:
+                    printer_disp += " + " + printer_2  # v1.5.0: 2台印刷
             self.tree_accounts.insert("", "end", values=(
                 acc.get("display_name", ""),
                 acc.get("copies", 1),
@@ -1025,6 +1080,11 @@ class LinePrintReceiver:
                 cfg.get("reply_cooldown_minutes")))
             self.var_auto_mark_read.set(
                 routing.coerce_bool(cfg.get("auto_mark_read"), default=True))
+            # PDFまとめ（v1.4.0）: 不正値は 120秒/ON に正規化
+            self.var_merge_pdf.set(
+                routing.coerce_bool(cfg.get("merge_pdf_enabled"), default=True))
+            self.var_merge_wait.set(routing.normalize_merge_wait_seconds(
+                cfg.get("merge_pdf_wait_seconds")))
             self.accounts = [a for a in cfg.get("accounts", []) if isinstance(a, dict)]
             self.var_default_folder.set(cfg.get("default_save_folder", ""))
             try:
@@ -1062,6 +1122,8 @@ class LinePrintReceiver:
             "respond_on_holidays": bool(self.var_holiday_respond.get()),
             "reply_cooldown_minutes": self._get_cooldown_minutes(),
             "auto_mark_read": bool(self.var_auto_mark_read.get()),
+            "merge_pdf_enabled": bool(self.var_merge_pdf.get()),
+            "merge_pdf_wait_seconds": self._get_merge_wait_seconds(),
             "known_senders": dict(self.known_senders),
             "github_repo": self._github_repo,
             "business_hours": self._collect_business_hours(),
@@ -1258,6 +1320,166 @@ class LinePrintReceiver:
             self._log_safe(f"自動削除処理エラー（次回再試行）: {e}")
         finally:
             self._auto_delete_running = False
+
+    # -----------------------------------------------------------------------
+    # 複数枚画像→1つのPDF統合（v1.4.0）
+    # 画像は現行どおり受信毎に即保存・即印刷。最後の受信からN秒でグループを
+    # 確定し、2枚以上ならPDFへ統合 → 成功時のみ元画像を削除する。
+    # グループ状態はメモリ内のみ（再起動で消えても画像は保存済み）。
+    # -----------------------------------------------------------------------
+    def _get_merge_wait_seconds(self) -> int:
+        try:
+            return routing.normalize_merge_wait_seconds(self.var_merge_wait.get())
+        except Exception:
+            return routing.MERGE_WAIT_DEFAULT_SEC
+
+    def _register_merge_image(self, user_id: str, saved_path: str,
+                              event_ts_ms=None):
+        """保存済み画像をまとめ窓グループへ登録（新着毎にタイマーリセット）。
+
+        - .jpg/.jpeg/.png 以外（.gif/.webp等）は登録しない（PDF化で残フレームが
+          失われるため現行どおり画像のまま残す）
+        - バックログ分割: 直前画像とのイベント送信時刻差がまとめ待ち秒数を
+          超える場合（PC停止明けの一括処理等）、既存グループを即確定してから
+          新グループを開始する（数日離れた別処方箋の混合防止）
+        - いかなる失敗でも例外を外へ出さない（画像は保存済み。統合は付加機能で
+          あり、受信パイプラインを止めない）
+        """
+        try:
+            if not self.var_merge_pdf.get():
+                return
+            if not routing.is_mergeable_image(saved_path):
+                return  # 対象外形式 → 現行どおり画像のまま（グループにも入れない）
+            import time as _time
+            split = None
+            with self._merge_lock:
+                self._merge_groups, split = routing.split_backlog_group(
+                    self._merge_groups, user_id, event_ts_ms,
+                    self._get_merge_wait_seconds())
+                self._merge_groups = routing.add_to_merge_group(
+                    self._merge_groups, user_id, saved_path, _time.time(),
+                    event_ts_ms=event_ts_ms)
+            if split:
+                # 別回の送信と判定した前グループを即確定（窓を待たない）
+                threading.Thread(
+                    target=self._merge_finalize_worker,
+                    args=([(routing.normalize_user_id(user_id), split)],),
+                    daemon=True).start()
+        except Exception as e:
+            self._log_safe(f"PDFまとめ登録エラー（画像は保存済みのまま）: {e}")
+
+    def _merge_check_tick(self):
+        """5秒毎のまとめ窓確定チェック（メインスレッド。実統合はワーカーへ）。
+
+        次周期の予約を先頭で行い、以降で何が起きてもタイマー連鎖が
+        途切れないようにする（v1.3.2 耐性総点検と同方式）。
+        """
+        self.root.after(MERGE_CHECK_INTERVAL_MS, self._merge_check_tick)
+        try:
+            if not self.var_merge_pdf.get():
+                # OFFに切り替えられた → 未確定グループは統合せず破棄
+                # （画像は保存済みのまま = 完全に現行挙動へ復帰）
+                with self._merge_lock:
+                    self._merge_groups = {}
+                return
+            import time as _time
+            wait = self._get_merge_wait_seconds()
+            with self._merge_lock:
+                due, keep = routing.select_groups_to_finalize(
+                    self._merge_groups, _time.time(), wait)
+                # 確定分をロック内で原子的に取り出す → 以後の新着は新グループ
+                # （確定処理中のレースでも取りこぼし・二重統合なし）
+                self._merge_groups = keep
+            if due:
+                threading.Thread(target=self._merge_finalize_worker,
+                                 args=(due,), daemon=True).start()
+        except Exception as e:
+            self._log(f"PDFまとめチェックエラー（次回再試行）: {e}")
+
+    def _merge_finalize_worker(self, due):
+        """確定グループ群を順に統合（ワーカースレッド）。"""
+        for user_id, group in due:
+            try:
+                self._finalize_merge_group(user_id, group)
+            except Exception as e:
+                # 想定外でも元画像は保存済みのまま残る（無言死禁止）
+                self._log_safe(f"PDF統合エラー（元画像はそのまま残ります）: {e}")
+
+    def _finalize_merge_group(self, user_id: str, group: dict):
+        """1グループを統合: 2枚以上→PDF生成→成功時のみ元画像削除→記録付け替え。
+
+        1枚のみ（または既にファイルが無い）場合は何もしない = 現行どおり画像のまま。
+        """
+        raw_paths = group.get("paths", []) if isinstance(group, dict) else []
+        paths = [p for p in raw_paths if isinstance(p, str) and os.path.isfile(p)]
+        if len(paths) < 2:
+            return
+
+        pdf_name = routing.build_pdf_filename(paths[0], len(paths))
+        out_path = os.path.join(os.path.dirname(paths[0]), pdf_name)
+        try:
+            actual = pdf_merge.merge_images_to_pdf(paths, out_path)
+        except pdf_merge.PdfMergeError as e:
+            self._log_safe(f"PDF統合失敗（元画像はそのまま残ります）: {e}")
+            return
+
+        # 元画像削除前ガード: 生成PDFの実在+サイズ>0 を確認してから削除に進む
+        # （PDFが確認できない状態で元画像を消す経路を残さない）
+        try:
+            pdf_ok = os.path.isfile(actual) and os.path.getsize(actual) > 0
+        except Exception:
+            pdf_ok = False
+        if not pdf_ok:
+            self._log_safe(f"PDF統合の生成確認に失敗（元画像はそのまま残ります）: {actual}")
+            return
+
+        # 統合成功 → 元画像を削除（失敗した分は残置してログ = 無言で消さない/残さない）
+        deleted = []
+        for p in paths:
+            try:
+                os.remove(p)
+                deleted.append(p)
+            except Exception as e:
+                self._log_safe(f"PDF統合後の元画像削除に失敗（画像はそのまま残ります）: "
+                               f"{os.path.basename(p)} ({e})")
+
+        # saved_files.json の付け替え（v1.3.2 自動削除との整合）:
+        # 実際に削除できた元画像の記録のみ除去し、PDFを新規登録（保存時刻=生成時刻）。
+        # 削除に失敗して残った画像の記録は保持（自動削除デーモンが後で掃除できる）
+        try:
+            import time as _time
+            registered = routing.find_account(self.accounts, user_id) is not None
+            with self._saved_files_lock:
+                sf = routing.remove_saved_entries(self._saved_files, deleted)
+                if registered:
+                    sf = routing.add_saved_file(sf, actual, user_id, _time.time())
+                self._saved_files = sf
+                self._save_saved_files_locked()
+        except Exception as e:
+            self._log_safe(f"PDF統合の保存記録更新エラー（PDF・画像は影響なし）: {e}")
+
+        self._log_safe(f"PDF統合完了: {os.path.basename(actual)}（全{len(paths)}枚を1つのPDFにまとめました）")
+
+    def _flush_merge_groups_on_exit(self):
+        """アプリ終了時に未確定グループを即時フラッシュ（待ち時間を待たず確定）。
+
+        フラッシュ失敗でも終了はブロックしない（画像は保存済みなので損失なし）。
+        """
+        with self._merge_lock:
+            groups = self._merge_groups
+            self._merge_groups = {}
+        if not groups:
+            return
+        try:
+            if not self.var_merge_pdf.get():
+                return  # OFF なら統合せず破棄（現行挙動）
+        except Exception:
+            return
+        for user_id, group in groups.items():
+            try:
+                self._finalize_merge_group(user_id, group)
+            except Exception:
+                pass  # 終了を止めない（画像は保存済み）
 
     # -----------------------------------------------------------------------
     # 保留返信キュー（営業時間外の返信繰り延べ / v1.2.0）
@@ -1708,15 +1930,26 @@ class LinePrintReceiver:
                 self._log_safe(f"一時ファイル作成失敗のため印刷をスキップ（保存は実行）: {e}")
             if tmp_path:
                 printed_attempted = True
+                # v1.5.0: 2台目プリンターが設定されていれば各プリンターに部数分ずつ印刷。
+                # 同一実機の重複（1台目=OSデフォルト と 2台目=その実名 等）は1回に統合
                 try:
-                    printing.print_image_color(tmp_path, plan.printer_name, plan.copies)
-                    pname = plan.printer_name or "(OSデフォルト)"
-                    self._log_safe(f"印刷完了: {filename} × {plan.copies}部（カラー / {pname}）")
-                except printing.PrintError as e:
-                    # 存在しないプリンター名（入替後）等もここに来る。保存・返信は継続
-                    self._log_safe(f"印刷失敗（保存・返信は継続）: {e}")
-                except Exception as e:
-                    self._log_safe(f"印刷失敗（保存・返信は継続）: {e}")
+                    os_default = printing.get_default_printer()
+                except Exception:
+                    os_default = ""
+                targets = routing.build_print_targets(
+                    plan.printer_name, plan.printer_name_2, os_default)
+                total = len(targets)
+                for idx, target in enumerate(targets, 1):
+                    pname = target or "(OSデフォルト)"
+                    seq = f" [{idx}/{total}]" if total > 1 else ""
+                    try:
+                        printing.print_image_color(tmp_path, target, plan.copies)
+                        self._log_safe(f"印刷完了{seq}: {filename} × {plan.copies}部（カラー / {pname}）")
+                    except printing.PrintError as e:
+                        # 存在しないプリンター名（入替後）等もここに来る。他プリンター・保存・返信は継続
+                        self._log_safe(f"印刷失敗{seq}（他の工程は継続）: {e}")
+                    except Exception as e:
+                        self._log_safe(f"印刷失敗{seq}（他の工程は継続）: {e}")
         elif self.var_print_enabled.get() and decision.is_registered and not decision.print_enabled:
             self._log_safe(f"印刷スキップ: {decision.account_name or decision.user_id[:8]} は印刷OFF設定"
                            "（保存・返信は通常どおり）")
@@ -1753,6 +1986,14 @@ class LinePrintReceiver:
                 os.remove(tmp_path)
             except Exception:
                 pass
+
+        # --- 複数枚画像→PDF統合のまとめ窓へ登録（v1.4.0）---
+        # キーは userId のみ（同姓同名の別人を誤統合しない）。userId 欠落
+        # （グループ発言等）は登録されず、単独画像のまま残る（安全側）。
+        # イベント timestamp はバックログ分割判定（別回送信の混合防止）に使用
+        self._register_merge_image(
+            decision.user_id, saved_path,
+            event.get("timestamp") if isinstance(event, dict) else None)
 
         # --- 定型文返信（営業時間・祝日による分岐）---
         # none  = 返信文が空（職員アカウント等）→ 返信もキュー投入もしない
@@ -2280,6 +2521,12 @@ if not errorlevel 1 goto waitloop
             return
         self._quitting = True
         try:
+            # 未確定のPDFまとめグループを即時フラッシュ（v1.4.0。
+            # 失敗しても終了はブロックしない = 画像は保存済みで損失なし）
+            self._flush_merge_groups_on_exit()
+        except Exception:
+            pass
+        try:
             self._stop_server()
             self._save_config()
         except Exception:
@@ -2328,6 +2575,8 @@ if not errorlevel 1 goto waitloop
         self.root.after(5000, self._pending_flush_tick)
         # 保存ファイルの自動削除: 起動10秒後に初回 →以降1時間毎（v1.3.2）
         self.root.after(10000, self._auto_delete_tick)
+        # PDFまとめ窓の確定チェック: 5秒毎（v1.4.0）
+        self.root.after(MERGE_CHECK_INTERVAL_MS, self._merge_check_tick)
         self.root.mainloop()
 
     def _on_close(self):
