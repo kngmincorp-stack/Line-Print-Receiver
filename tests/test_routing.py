@@ -1339,5 +1339,230 @@ class TestSecondPrinter(unittest.TestCase):
                          ["A", "Brother X"])
 
 
+# ===========================================================================
+# v1.6.0 アカウント追加ダイアログの名前検索（S1-S12 過剰 / T1-T12 過小）
+# ===========================================================================
+UID_A = "U1a2b3c4d5e6f708192a3b4c5d6e7f809"
+UID_B = "Uffeeddccbbaa99887766554433221100"
+
+
+class TestSenderSearch(unittest.TestCase):
+
+    def m(self, query, name, uid=UID_B):
+        return routing.match_sender(query, name, uid)
+
+    # --- 過剰マッチ系（当たってはいけない） ---
+    def test_S1_no_kanji_reading(self):
+        """漢字→読みの変換はしない"""
+        self.assertFalse(self.m("やまだ", "山田"))
+        self.assertFalse(self.m("ヤマダ", "山田太郎"))
+
+    def test_S2_multi_terms_are_and(self):
+        self.assertFalse(self.m("山田 花子", "山田太郎"))
+        self.assertFalse(self.m("山田　花子", "山田 太郎"))
+
+    def test_S3_order_matters_within_term(self):
+        self.assertFalse(self.m("田中", "中田"))
+
+    def test_S4_dakuten_not_ignored(self):
+        """濁点の有無は別の文字（ハタ≠ハダ）"""
+        self.assertFalse(self.m("はた", "ハダ"))
+        self.assertFalse(self.m("ﾊﾀ", "ハダ"))
+
+    def test_S5_uid_not_substring_match(self):
+        """userId は前方一致のみ。途中の一致では当たらない"""
+        self.assertFalse(self.m("ffeeddcc", "田中", UID_B))    # 先頭の U を除いた途中
+        self.assertFalse(self.m("U1a2b3c4", "田中", UID_B))    # 別人の userId
+
+    def test_S6_uid_short_prefix_does_not_hit_everyone(self):
+        """全 userId は U で始まるので、短すぎる前方一致では当てない（u 1文字で全件ヒットしない）"""
+        self.assertFalse(self.m("u", "田中", UID_B))
+        self.assertFalse(self.m("U", "田中", UID_B))
+        self.assertFalse(self.m("Uff", "田中", UID_B))
+
+    def test_S7_similar_name(self):
+        self.assertFalse(self.m("たなか", "たなべ"))
+        self.assertFalse(self.m("薬局A", "薬局B"))
+
+    def test_S8_non_string_inputs_no_exception(self):
+        for name in (None, 123, ["x"], {}):
+            self.assertFalse(self.m("山田", name, UID_B))
+        self.assertFalse(routing.match_sender("山田", "田中", None))
+        self.assertFalse(routing.match_sender("山田", "田中", 12345))
+
+    def test_S9_empty_name_does_not_match_nonempty_query(self):
+        self.assertFalse(self.m("a", ""))
+        self.assertFalse(self.m("山", "   "))
+
+    # --- 過小マッチ系（当たるべき） ---
+    def test_T1_hiragana_katakana_halfwidth(self):
+        for name in ("ヤマダ", "ﾔﾏﾀﾞ", "やまだ", "ヤマダ薬局", "株式会社ﾔﾏﾀﾞ"):
+            self.assertTrue(self.m("やまだ", name), name)
+        self.assertTrue(self.m("ヤマダ", "やまだ"))
+        self.assertTrue(self.m("ﾔﾏﾀﾞ", "やまだ"))
+
+    def test_T2_case_and_fullwidth_alnum(self):
+        self.assertTrue(self.m("abc", "ＡＢＣ薬局"))
+        self.assertTrue(self.m("ＡＢＣ", "abc薬局"))
+        self.assertTrue(self.m("ABC", "aBc"))
+        self.assertTrue(self.m("１２３", "店舗123"))
+
+    def test_T3_name_side_spaces_ignored(self):
+        self.assertTrue(self.m("山田太郎", "山田 太郎"))
+        self.assertTrue(self.m("山田太郎", "山田　太郎"))
+        self.assertTrue(self.m("山田太郎", " 山田\t太郎 "))
+
+    def test_T4_query_spaces_split_and(self):
+        self.assertTrue(self.m("山田 太郎", "山田太郎"))
+        self.assertTrue(self.m("山田　太郎", "太郎山田"))   # AND は順不同
+        self.assertTrue(self.m("  山田  ", "山田"))
+
+    def test_T5_uid_prefix(self):
+        self.assertTrue(self.m("U1a2b3c4", "U1a2b3c4", UID_A))   # 表示名=userId先頭8文字の行
+        self.assertTrue(self.m("U1a2b3c4", "田中", UID_A))
+        self.assertTrue(self.m("u1a2b3c4", "田中", UID_A))      # 大文字小文字
+        self.assertTrue(self.m("Ｕ１ａ２", "田中", UID_A))       # 全角
+        self.assertTrue(self.m(UID_A, "田中", UID_A))           # 完全一致
+
+    def test_T6_zero_width_chars_ignored(self):
+        self.assertTrue(self.m("山田", "山​田"))
+        self.assertTrue(self.m("山​田", "山田"))
+        self.assertTrue(self.m("山田", "﻿山田"))
+
+    def test_T7_mixed_term_name_and_uid(self):
+        """各語は 表示名の部分一致 または userId 前方一致 のどちらかで当たればよい"""
+        self.assertTrue(self.m("田中 U1a2b", "田中", UID_A))
+        self.assertFalse(self.m("田中 U1a2b", "田中", UID_B))
+
+    def test_T8_long_vowel_and_symbols(self):
+        self.assertTrue(self.m("らーめん", "ラーメン屋"))
+        self.assertTrue(self.m("(株)", "（株）山田"))
+
+    def test_T9_empty_query_matches_all(self):
+        for q in ("", "   ", "　", None):
+            self.assertTrue(routing.match_sender(q, "誰でも", UID_A), repr(q))
+            self.assertTrue(routing.match_sender(q, None, UID_A), repr(q))
+
+    # --- 一覧の構築と絞り込み ---
+    def test_build_history_rows(self):
+        ks = {
+            UID_A: {"display_name": "山田", "last_received": "2026-11-01 10:00:00"},
+            UID_B: {"display_name": "田中", "last_received": "2026-12-01 09:00:00"},
+            "Uregistered000000000000000000000": {"display_name": "登録済み", "last_received": "x"},
+            "Ubroken00000000000000000000000000": "壊れた値",
+            "Unoname0000000000000000000000000": {"display_name": None, "last_received": None},
+            "": {"display_name": "空userId", "last_received": "2026-12-02"},
+        }
+        rows = routing.build_history_rows(ks, {"Uregistered000000000000000000000"})
+        uids = [r[0] for r in rows]
+        self.assertNotIn("Uregistered000000000000000000000", uids)
+        self.assertNotIn("", uids)                       # 登録できない空 userId は出さない
+        self.assertEqual(uids[0], UID_B)                 # 新しい受信が上
+        names = dict((r[0], r[1]) for r in rows)
+        self.assertEqual(names["Ubroken00000000000000000000000000"], "Ubroken0")
+        self.assertEqual(names["Unoname0000000000000000000000000"], "Unoname0")
+        for r in rows:
+            self.assertTrue(all(isinstance(x, str) for x in r), r)
+        self.assertEqual(routing.build_history_rows(None, None), [])
+
+    def test_filter_history_rows_keeps_order(self):
+        rows = [(UID_B, "ヤマダ花子", "2"), (UID_A, "山田太郎", "1"),
+                ("Uccc00000000000000000000000000000", "やまだ次郎", "0")]
+        self.assertEqual(routing.filter_history_rows(rows, ""), rows)
+        got = routing.filter_history_rows(rows, "やまだ")
+        self.assertEqual([r[0] for r in got],
+                         [UID_B, "Uccc00000000000000000000000000000"])
+        self.assertEqual(routing.filter_history_rows(rows, "存在しない名前"), [])
+
+    def test_filter_performance_500_rows(self):
+        import time
+        rows = [("U%032x" % i, "患者%03d ﾔﾏﾀﾞ" % i, "") for i in range(500)]
+        t0 = time.perf_counter()
+        for q in ("や", "やま", "やまだ", "やまだ 12", ""):
+            routing.filter_history_rows(rows, q)
+        self.assertLess(time.perf_counter() - t0, 0.5)
+
+
+# ===========================================================================
+# v1.6.0 ウィンドウサイズの記憶（W1-W12）
+# ===========================================================================
+class TestWindowSize(unittest.TestCase):
+    D = (680, 760)       # 既定
+    MIN = (680, 760)     # 最小
+    SCREEN = (1920, 1080)
+
+    def n(self, value, screen=SCREEN):
+        return routing.normalize_window_size(value, self.D, self.MIN, screen)
+
+    def test_W1_missing_returns_default(self):
+        for v in (None, {}, [], "800x900", 123):
+            self.assertEqual(self.n(v), self.D, repr(v))
+
+    def test_W2_non_numeric_returns_default(self):
+        for v in ({"width": "900", "height": 800}, {"width": None, "height": 800},
+                  {"width": True, "height": 800}, {"width": float("nan"), "height": 800},
+                  {"width": float("inf"), "height": 800}, {"width": [900], "height": 800}):
+            self.assertEqual(self.n(v), self.D, repr(v))
+
+    def test_W3_zero_or_negative_returns_default(self):
+        for v in ({"width": 0, "height": 800}, {"width": 900, "height": -1},
+                  {"width": -900, "height": -800}):
+            self.assertEqual(self.n(v), self.D, repr(v))
+
+    def test_W4_below_minimum_clamped_up(self):
+        self.assertEqual(self.n({"width": 1, "height": 1}), self.MIN)
+        self.assertEqual(self.n({"width": 500, "height": 900}), (680, 900))
+
+    def test_W5_larger_than_screen_clamped(self):
+        self.assertEqual(self.n({"width": 5000, "height": 4000}), (1920, 1080))
+        self.assertEqual(self.n({"width": 900, "height": 4000}), (900, 1080))
+
+    def test_W6_screen_smaller_than_minimum_keeps_minimum(self):
+        """画面が最小サイズより小さい場合は最小を優先（設定欄・OKが見切れない）"""
+        self.assertEqual(self.n({"width": 900, "height": 900}, screen=(640, 480)), self.MIN)
+
+    def test_W7_valid_value_kept_and_float_truncated(self):
+        self.assertEqual(self.n({"width": 900, "height": 1000}), (900, 1000))
+        self.assertEqual(self.n({"width": 900.7, "height": 1000.2}), (900, 1000))
+
+    def test_W8_unknown_screen_no_upper_clamp(self):
+        for scr in (None, (0, 0), ("x", None)):
+            self.assertEqual(self.n({"width": 3000, "height": 2000}, screen=scr), (3000, 2000))
+
+    def test_W9_sanitize_keeps_only_known_valid_entries(self):
+        raw = {
+            "main": {"width": 900, "height": 800},
+            "account_add": {"width": "x", "height": 1},
+            "account_edit": {"width": 700, "height": 600, "x": 5},
+            "bogus": {"width": 900, "height": 800},
+        }
+        self.assertEqual(routing.sanitize_window_sizes(raw), {
+            "main": {"width": 900, "height": 800},
+            "account_edit": {"width": 700, "height": 600},
+        })
+        for bad in (None, [], "x", 1):
+            self.assertEqual(routing.sanitize_window_sizes(bad), {})
+
+    def test_W10_sanitize_drops_absurd_sizes(self):
+        self.assertEqual(routing.sanitize_window_sizes(
+            {"main": {"width": 10 ** 9, "height": 800}}), {})
+
+    def test_W11_should_record_only_normal_visible(self):
+        f = routing.should_record_window_size
+        self.assertTrue(f("normal", True, 900, 800, self.MIN))
+        self.assertFalse(f("zoomed", True, 1920, 1040, self.MIN))     # 最大化中は記憶しない
+        self.assertFalse(f("iconic", True, 900, 800, self.MIN))       # 最小化
+        self.assertFalse(f("withdrawn", False, 900, 800, self.MIN))   # トレイ格納・--autostart
+        self.assertFalse(f("normal", False, 900, 800, self.MIN))      # 非表示
+        self.assertFalse(f("normal", True, 1, 1, self.MIN))           # 1x1
+        self.assertFalse(f("normal", True, 679, 800, self.MIN))       # 最小未満
+
+    def test_W12_should_record_bad_inputs_no_exception(self):
+        f = routing.should_record_window_size
+        self.assertFalse(f(None, True, 900, 800, self.MIN))
+        self.assertFalse(f("normal", True, "900", 800, self.MIN))
+        self.assertTrue(f("normal", True, 900, 800, None))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

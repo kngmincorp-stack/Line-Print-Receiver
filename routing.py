@@ -1243,3 +1243,178 @@ def update_known_senders(known_senders, user_id, display_name, timestamp_str) ->
         "last_received": _clean_text(timestamp_str),
     }
     return base
+
+
+# ---------------------------------------------------------------------------
+# v1.6.0 アカウント追加ダイアログの名前検索（純粋関数）
+# ---------------------------------------------------------------------------
+# 【過剰マッチ系】S1 漢字→読み変換しない（やまだ≠山田） / S2 複数語は AND /
+#   S3 語内の順序は保持（田中≠中田） / S4 濁点は無視しない（はた≠ハダ） /
+#   S5 userId は前方一致のみ（途中一致しない） / S6 userId の前方一致は
+#   SEARCH_UID_PREFIX_MIN 文字以上（全員が U 始まりなので "u" で全件ヒットさせない） /
+#   S8 非文字列でも例外なし
+# 【過小マッチ系】T1 ひらがな/カタカナ/半角カナ同一視 / T2 大文字小文字・全角英数 /
+#   T3 表示名側の空白無視 / T4 検索語は空白（全角含む）区切りで AND /
+#   T5 userId 前方一致（大小・全角も可） / T6 ゼロ幅文字などの書式文字を無視 /
+#   T9 空・空白のみの検索語は全件
+
+import unicodedata as _unicodedata
+
+SEARCH_UID_PREFIX_MIN = 4  # "U" + 3文字。表示名が userId 先頭8文字の行を探す用途
+
+
+def normalize_search_text(text) -> str:
+    """照合用の正規化: NFKC → casefold → カタカナをひらがなへ → 空白・書式文字を除去。"""
+    if not isinstance(text, str):
+        return ""
+    s = _unicodedata.normalize("NFKC", text).casefold()
+    out = []
+    for ch in s:
+        if ch.isspace() or _unicodedata.category(ch) == "Cf":
+            continue  # 空白（全角含む）・ゼロ幅文字/BOM 等
+        code = ord(ch)
+        if 0x30A1 <= code <= 0x30F6 or code in (0x30FD, 0x30FE):
+            ch = chr(code - 0x60)  # ァ-ヶ → ぁ-ゖ、ヽヾ → ゝゞ
+        out.append(ch)
+    return "".join(out)
+
+
+def split_search_terms(query) -> list:
+    """検索語を空白（全角含む）で分割し、正規化済みの語のリストを返す（空語は除く）。"""
+    if not isinstance(query, str):
+        return []
+    terms = []
+    for raw in _unicodedata.normalize("NFKC", query).split():
+        t = normalize_search_text(raw)
+        if t:
+            terms.append(t)
+    return terms
+
+
+def _term_hits(term, norm_name, norm_uid) -> bool:
+    if term in norm_name:
+        return True
+    return (len(term) >= SEARCH_UID_PREFIX_MIN and bool(norm_uid)
+            and norm_uid.startswith(term))
+
+
+def match_sender(query, display_name, user_id) -> bool:
+    """検索語が 表示名（部分一致）/ userId（前方一致）に当たるか。
+
+    各語は「表示名の部分一致」または「userId の前方一致」のどちらかで当たればよく、
+    全語が当たったとき True（AND）。空の検索語は全件 True。
+    """
+    terms = split_search_terms(query)
+    if not terms:
+        return True
+    norm_name = normalize_search_text(display_name)
+    norm_uid = normalize_search_text(user_id)
+    return all(_term_hits(t, norm_name, norm_uid) for t in terms)
+
+
+def build_history_rows(known_senders, registered_ids) -> list:
+    """追加ダイアログの受信履歴一覧 [(user_id, display_name, last_received)] を作る。
+
+    - 登録済み・空 userId（登録不能）は除外
+    - 表示名が空/非文字列なら userId 先頭8文字、日時が非文字列なら ""（並べ替えで落ちない）
+    - 新しい受信が上
+    """
+    ks = known_senders if isinstance(known_senders, dict) else {}
+    registered = set(registered_ids or [])
+    rows = []
+    for uid, info in ks.items():
+        if not isinstance(uid, str) or not uid.strip() or uid in registered:
+            continue
+        info = info if isinstance(info, dict) else {}
+        name = _clean_text(info.get("display_name")) or uid[:8]
+        last = _clean_text(info.get("last_received"))
+        rows.append((uid, name, last))
+    rows.sort(key=lambda r: r[2], reverse=True)
+    return rows
+
+
+WINDOW_SIZE_KEYS = ("main", "account_add", "account_edit")
+WINDOW_SIZE_MAX = 20000  # これを超える値は壊れた値として捨てる
+
+
+def _positive_int(value):
+    """正の有限数なら int（小数は切り捨て）、それ以外は None。bool は数値扱いしない。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value != value or value in (float("inf"), float("-inf")):
+        return None
+    n = int(value)
+    return n if n > 0 else None
+
+
+def _size_pair(value):
+    if not isinstance(value, (tuple, list)) or len(value) != 2:
+        return None
+    w, h = _positive_int(value[0]), _positive_int(value[1])
+    return (w, h) if w and h else None
+
+
+def normalize_window_size(value, default, minimum, screen=None) -> tuple:
+    """保存値 {"width", "height"} を (w, h) に正規化する。
+
+    - 項目なし・非数値・0以下 → default
+    - 最小未満 → 最小へ、画面より大きい → 画面へ丸める（画面が最小より小さいときは最小を優先）
+    - screen が不明なら上限なし
+    """
+    dw, dh = _size_pair(default) or (1, 1)
+    mn = _size_pair(minimum) or (1, 1)
+    if isinstance(value, dict):
+        w, h = _positive_int(value.get("width")), _positive_int(value.get("height"))
+    else:
+        w = h = None
+    if not w or not h:
+        w, h = dw, dh
+    scr = _size_pair(screen)
+    if scr:
+        w, h = min(w, scr[0]), min(h, scr[1])
+    return max(w, mn[0]), max(h, mn[1])
+
+
+def sanitize_window_sizes(value) -> dict:
+    """config.json の window_sizes を、既知キーの正しい値だけに絞った新しい辞書で返す。"""
+    out = {}
+    if not isinstance(value, dict):
+        return out
+    for key in WINDOW_SIZE_KEYS:
+        entry = value.get(key)
+        if not isinstance(entry, dict):
+            continue
+        w, h = _positive_int(entry.get("width")), _positive_int(entry.get("height"))
+        if w and h and w <= WINDOW_SIZE_MAX and h <= WINDOW_SIZE_MAX:
+            out[key] = {"width": w, "height": h}
+    return out
+
+
+def should_record_window_size(state, viewable, width, height, minimum) -> bool:
+    """閉じる/格納する時点のサイズを記憶してよいか。
+
+    通常表示（state == "normal"）かつ表示中で、最小サイズ以上のときだけ True。
+    最大化（zoomed）・最小化（iconic）・非表示（withdrawn / --autostart / トレイ格納）・
+    1x1 などの値は記憶しない（前回の通常サイズを保つ）。
+    """
+    if state != "normal" or not viewable:
+        return False
+    w, h = _positive_int(width), _positive_int(height)
+    if not w or not h:
+        return False
+    mn = _size_pair(minimum) or (1, 1)
+    return w >= mn[0] and h >= mn[1]
+
+
+def filter_history_rows(rows, query) -> list:
+    """rows（build_history_rows の形）を検索語で絞り込む。順序は保持。"""
+    terms = split_search_terms(query)
+    if not terms:
+        return list(rows)
+    out = []
+    for row in rows:
+        norm_name = normalize_search_text(row[1])
+        norm_uid = normalize_search_text(row[0])
+        if all(_term_hits(t, norm_name, norm_uid) for t in terms):
+            out.append(row)
+    return out
