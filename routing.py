@@ -1406,6 +1406,85 @@ def should_record_window_size(state, viewable, width, height, minimum) -> bool:
     return w >= mn[0] and h >= mn[1]
 
 
+WORK_AREA_MIN = (200, 150)  # これより狭い作業領域は取得失敗とみなして画面全体を使う
+
+
+def _int_or_none(value):
+    """有限の数なら int、それ以外は None（負や 0 も許す。座標用）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value != value or value in (float("inf"), float("-inf")):
+        return None
+    return int(value)
+
+
+def sanitize_work_area(rect, screen):
+    """作業領域 (left, top, right, bottom) を検証して返す（v1.6.2）。
+
+    - 画面サイズ（Tk の winfo_screenwidth/height）が分かれば、その内側に収める
+      （OS と Tk で表示倍率の扱いが食い違って大きく返った場合の保険）
+    - 取得失敗・異常値・極端に狭い値 → 画面全体 (0, 0, 画面幅, 画面高さ)
+    - 画面も不明 → None（呼び出し側は上限なしとして扱う）
+    """
+    scr = _size_pair(screen)
+    full = (0, 0, scr[0], scr[1]) if scr else None
+    if not isinstance(rect, (tuple, list)) or len(rect) != 4:
+        return full
+    left, top, right, bottom = (_int_or_none(v) for v in rect)
+    if None in (left, top, right, bottom):
+        return full
+    if scr:
+        left, top = max(left, 0), max(top, 0)
+        right, bottom = min(right, scr[0]), min(bottom, scr[1])
+    if right - left < WORK_AREA_MIN[0] or bottom - top < WORK_AREA_MIN[1]:
+        return full
+    return (left, top, right, bottom)
+
+
+def client_size_limit(work, reserve):
+    """作業領域から、タイトルバーと枠の分（reserve）を引いた中身の最大サイズ。work が None なら None。"""
+    if not isinstance(work, (tuple, list)) or len(work) != 4:
+        return None
+    rw, rh = _size_pair(reserve) or (0, 0)
+    return (max(1, work[2] - work[0] - rw), max(1, work[3] - work[1] - rh))
+
+
+def clamp_window_position(x, y, outer_w, outer_h, work):
+    """窓（枠込みの大きさ）が作業領域からはみ出さない位置を返す。
+
+    作業領域より大きい窓は左上を合わせる（タイトルバーを必ず掴める位置に置く）。
+    work が None なら負の座標だけ 0 に直す。
+    """
+    x, y = _int_or_none(x) or 0, _int_or_none(y) or 0
+    if not isinstance(work, (tuple, list)) or len(work) != 4:
+        return max(x, 0), max(y, 0)
+    left, top, right, bottom = work
+    ow, oh = _positive_int(outer_w) or 1, _positive_int(outer_h) or 1
+    x = max(min(x, right - ow), left)
+    y = max(min(y, bottom - oh), top)
+    return x, y
+
+
+def scrollbars_needed(avail_w, avail_h, req_w, req_h, vbar_w, hbar_h):
+    """中身 (req_w, req_h) を枠 (avail_w, avail_h) に表示するのに縦/横スクロールバーが要るか。
+
+    片方のバーを出すと表示幅/高さがバーの分だけ減るので、もう片方の判定をやり直す。
+    異常値（0 以下・非数値）は (False, False)（スクロールさせない＝従来どおりの表示）。
+    """
+    aw, ah = _positive_int(avail_w), _positive_int(avail_h)
+    rw, rh = _positive_int(req_w) or 0, _positive_int(req_h) or 0
+    vb, hb = _positive_int(vbar_w) or 0, _positive_int(hbar_h) or 0
+    if not aw or not ah:
+        return False, False
+    need_v = rh > ah
+    need_h = rw > aw - (vb if need_v else 0)
+    if need_h and not need_v:
+        need_v = rh > ah - hb
+        if need_v:
+            need_h = rw > aw - vb
+    return need_v, need_h
+
+
 def filter_history_rows(rows, query) -> list:
     """rows（build_history_rows の形）を検索語で絞り込む。順序は保持。"""
     terms = split_search_terms(query)

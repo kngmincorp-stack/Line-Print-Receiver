@@ -63,7 +63,15 @@ DEFAULT_REPO = "kngmincorp-stack/Line-Print-Receiver"
 DEFAULT_RELAY_URL = "https://line-print-relay.omotenashi-ph.workers.dev"
 # ポーリング間隔は routing.poll_interval_seconds で動的決定（v1.3.3 営業時間連動）
 FALLBACK_SAVE_DIRNAME = "received"  # 保存先が完全未設定の場合の最終フォールバック
-MAIN_WINDOW_SIZE = (680, 760)       # メイン画面の既定サイズ = 最小サイズ（v1.6.0 で可変化）
+MAIN_WINDOW_SIZE = (680, 760)       # メイン画面の既定（初期）サイズ（v1.6.0 で可変化）
+# v1.6.2: 初期サイズより小さくもできる。下限は「5つのタブ見出しと下部の『更新を確認』・
+# 自動起動チェックが見え、タブの中身が数行見える」大きさ。収まらない中身はスクロールで届く
+MAIN_MIN_SIZE = (380, 220)
+# v1.6.2: アカウント追加/編集の下限。OK/キャンセルは常に下端に見え、他はスクロールで届く
+DIALOG_MIN_SIZE = (300, 160)
+# タイトルバーと枠の分（DPI 非対応アプリの論理ピクセル。Windows 10/11 で 約 31+8 / 8+8）。
+# 作業領域からこれを引いた大きさまでを、窓の中身の最大として扱う
+WINDOW_FRAME_RESERVE = (16, 40)
 
 
 def _app_dir():
@@ -185,6 +193,253 @@ def _release_singleton_mutex():
 
 
 # ---------------------------------------------------------------------------
+# 小さくした窓でも中身へ届くためのスクロール枠（v1.6.2）
+# ---------------------------------------------------------------------------
+def _work_area(widget):
+    """主モニターの作業領域 (left, top, right, bottom)（タスクバーを除く）。
+
+    このアプリは DPI 非対応のため、Windows が表示倍率に合わせて縮めた論理座標で返る
+    （Tk の winfo_screenwidth/height と同じ座標系）。取得できなければ画面全体、画面も不明なら None。
+    """
+    try:
+        screen = (widget.winfo_screenwidth(), widget.winfo_screenheight())
+    except Exception:
+        screen = None
+    rect = None
+    try:
+        from ctypes import wintypes
+        rc = wintypes.RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rc), 0):  # SPI_GETWORKAREA
+            rect = (rc.left, rc.top, rc.right, rc.bottom)
+    except Exception:
+        rect = None
+    return routing.sanitize_work_area(rect, screen)
+
+
+# マウスホイールを自分で処理する部品（この上では枠全体をスクロールしない）。
+# Listbox はドロップダウン表示中のプリンター一覧も含む（一覧のスクロールは従来どおり）
+_WHEEL_SELF_SCROLL_CLASSES = {"Text", "Treeview", "Listbox", "TScrollbar", "Scrollbar"}
+# ホイールで値を変えさせない部品（値は変えず、枠のスクロールに回す）
+_WHEEL_NO_VALUE_CHANGE_CLASSES = ("TCombobox", "TSpinbox")
+CONTENT_WATCH_INTERVAL_MS = 300   # 中身の希望サイズの変化を見る間隔
+
+
+class ScrollableFrame(ttk.Frame):
+    """中身が枠に収まらないときだけスクロールバーを出す枠。中身は self.inner に置く。
+
+    枠が中身より大きいときは中身を枠いっぱいに広げる（expand 指定の部品は従来どおり伸びる）。
+    中身が収まっている間はスクロールバーを出さないので、従来の見た目のまま。
+    """
+
+    def __init__(self, master, **kw):
+        super().__init__(master, **kw)
+        try:
+            bg = ttk.Style(self).lookup("TFrame", "background")
+        except Exception:
+            bg = ""
+        self.canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0)
+        if bg:
+            try:
+                self.canvas.configure(background=bg)
+            except tk.TclError:
+                pass
+        self.vsb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.hsb = ttk.Scrollbar(self, orient="horizontal", command=self.canvas.xview)
+        self.canvas.configure(yscrollcommand=self.vsb.set, xscrollcommand=self.hsb.set)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.rowconfigure(0, weight=1)
+        self.columnconfigure(0, weight=1)
+        self.inner = ttk.Frame(self.canvas)
+        self._item = self.canvas.create_window(0, 0, window=self.inner, anchor="nw")
+        self._need = (False, False)
+        self._last_req = None
+        self.bind("<Configure>", lambda _e: self.relayout(), add="+")
+        root = self._root()
+        if not getattr(root, "_lpr_scroll_bound", False):
+            root.bind_all("<MouseWheel>", _on_scroll_wheel, add="+")
+            root.bind_all("<Shift-MouseWheel>", _on_scroll_wheel, add="+")
+            root.bind_all("<FocusIn>", _on_scroll_focus, add="+")
+            # プリンター欄（Combobox）・部数などの数値欄（Spinbox）は、ttk の既定ではフォーカスが
+            # 無くてもホイールで値が変わる。枠をスクロールしているうちにポインタの下へ来ると、
+            # 印刷先・部数が無言で変わってしまうので、ホイールでは値を変えず枠のスクロールに回す
+            # （クラスの既定動作を置き換える。all より先に走るので "break" で止める）
+            for cls in _WHEEL_NO_VALUE_CHANGE_CLASSES:
+                root.bind_class(cls, "<MouseWheel>", _on_value_widget_wheel)
+            root._lpr_scroll_bound = True
+        # 中身の希望サイズが後から変わったとき（注記・状態表示の文字が伸びた等）に合わせ直す。
+        # Tk には「希望サイズが変わった」イベントが無いため、変化したときだけ relayout する
+        self._watch_id = self.after(CONTENT_WATCH_INTERVAL_MS, self._watch_content)
+
+    def _watch_content(self):
+        self._watch_id = None
+        try:
+            if not self.winfo_exists():
+                return
+            req = (self.inner.winfo_reqwidth(), self.inner.winfo_reqheight())
+            if self._last_req is not None and req != self._last_req:
+                self.relayout()
+            self._watch_id = self.after(CONTENT_WATCH_INTERVAL_MS, self._watch_content)
+        except (tk.TclError, RuntimeError):
+            return
+
+    def destroy(self):
+        # 予約した監視を取り消してから壊す（残すと破棄後に「invalid command name」が出る）
+        if getattr(self, "_watch_id", None):
+            try:
+                self.after_cancel(self._watch_id)
+            except (tk.TclError, RuntimeError):
+                pass
+            self._watch_id = None
+        super().destroy()
+
+    def fit_request(self):
+        """枠の希望サイズを中身の自然な大きさにする（ダイアログの初期サイズ計算用）。"""
+        self.inner.update_idletasks()
+        self.canvas.configure(width=self.inner.winfo_reqwidth(),
+                              height=self.inner.winfo_reqheight())
+
+    def relayout(self):
+        try:
+            aw, ah = self.winfo_width(), self.winfo_height()
+            rw, rh = self.inner.winfo_reqwidth(), self.inner.winfo_reqheight()
+            vbw, hbh = self.vsb.winfo_reqwidth(), self.hsb.winfo_reqheight()
+        except tk.TclError:
+            return
+        self._last_req = (rw, rh)
+        if aw <= 1 or ah <= 1:
+            return
+        need_v, need_h = routing.scrollbars_needed(aw, ah, rw, rh, vbw, hbh)
+        vw = aw - (vbw if need_v else 0)
+        vh = ah - (hbh if need_h else 0)
+        iw, ih = max(vw, rw), max(vh, rh)
+        self.canvas.itemconfigure(self._item, width=iw, height=ih)
+        self.canvas.configure(scrollregion=(0, 0, iw, ih))
+        if need_v:
+            self.vsb.grid(row=0, column=1, sticky="ns")
+        else:
+            self.vsb.grid_remove()
+            self.canvas.yview_moveto(0)
+        if need_h:
+            self.hsb.grid(row=1, column=0, sticky="ew")
+        else:
+            self.hsb.grid_remove()
+            self.canvas.xview_moveto(0)
+        self._need = (need_v, need_h)
+
+    def scroll(self, steps, horizontal=False):
+        need_v, need_h = self._need
+        if horizontal and need_h:
+            self.canvas.xview_scroll(steps, "units")
+        elif not horizontal and need_v:
+            self.canvas.yview_scroll(steps, "units")
+
+    def see(self, widget):
+        """widget が見える位置までスクロールする（Tab キーで画面外の欄へ移ったとき）。"""
+        need_v, need_h = self._need
+        if not (need_v or need_h):
+            return
+        try:
+            self.update_idletasks()
+            iw = int(float(self.canvas.itemcget(self._item, "width")))
+            ih = int(float(self.canvas.itemcget(self._item, "height")))
+            cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
+            x = widget.winfo_rootx() - self.inner.winfo_rootx()
+            y = widget.winfo_rooty() - self.inner.winfo_rooty()
+            w, h = widget.winfo_width(), widget.winfo_height()
+            left, top = self.canvas.canvasx(0), self.canvas.canvasy(0)
+        except (tk.TclError, ValueError):
+            return
+        if need_v and ih > 0:
+            if y < top:
+                self.canvas.yview_moveto(y / ih)
+            elif y + h > top + ch:
+                self.canvas.yview_moveto(max(0, min(y, y + h - ch)) / ih)
+        if need_h and iw > 0:
+            if x < left:
+                self.canvas.xview_moveto(x / iw)
+            elif x + w > left + cw:
+                self.canvas.xview_moveto(max(0, min(x, x + w - cw)) / iw)
+
+
+def _as_widget(ref, base):
+    if isinstance(ref, (tk.Misc,)):
+        return ref
+    try:
+        return base.nametowidget(ref)
+    except Exception:
+        return None
+
+
+def _scroll_owner_of(widget):
+    w = widget
+    while w is not None:
+        if isinstance(w, ScrollableFrame):
+            return w
+        w = getattr(w, "master", None)
+    return None
+
+
+def _on_scroll_wheel(event):
+    """マウスホイールで、ポインタの下にあるスクロール枠を動かす（Text/一覧の上では動かさない）。"""
+    try:
+        widget = event.widget
+        if not isinstance(widget, tk.Misc):
+            return
+        if isinstance(event.x_root, int) and isinstance(event.y_root, int):
+            under = _as_widget(widget.winfo_containing(event.x_root, event.y_root), widget)
+            if under is not None:
+                widget = under
+        if widget.winfo_class() in _WHEEL_SELF_SCROLL_CLASSES:
+            return
+        owner = _scroll_owner_of(widget)
+        if owner is not None:
+            _scroll_by_wheel(owner, event)
+    except Exception:
+        pass
+
+
+def _scroll_by_wheel(owner, event):
+    delta = int(event.delta or 0)
+    if delta == 0:
+        return
+    steps = -int(delta / 120) or (-1 if delta > 0 else 1)
+    try:
+        shift = bool(int(event.state or 0) & 0x0001)
+    except (TypeError, ValueError):
+        shift = False
+    owner.scroll(steps, horizontal=shift)
+
+
+def _on_value_widget_wheel(event):
+    """Combobox/Spinbox の上のホイール: 値は変えず、入っているスクロール枠を動かす。
+
+    "break" を返して、ttk 既定の値変更と all の _on_scroll_wheel（二重スクロール）を止める。
+    スクロール枠の外にある Combobox/Spinbox では何もしない（値は変わらない）。
+    """
+    try:
+        widget = event.widget
+        if isinstance(widget, tk.Misc):
+            owner = _scroll_owner_of(widget)
+            if owner is not None:
+                _scroll_by_wheel(owner, event)
+    except Exception:
+        pass
+    return "break"
+
+
+def _on_scroll_focus(event):
+    try:
+        widget = event.widget
+        if not isinstance(widget, tk.Misc):
+            return
+        owner = _scroll_owner_of(widget)
+        if owner is not None and widget is not owner.inner:
+            owner.see(widget)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
 # アカウント追加/編集ダイアログ
 # ---------------------------------------------------------------------------
 class AccountDialog(tk.Toplevel):
@@ -198,7 +453,7 @@ class AccountDialog(tk.Toplevel):
                  size_store=None):
         super().__init__(parent)
         self.title("アカウント編集" if account else "アカウント追加（受信履歴から選択）")
-        # v1.6.0: サイズ変更可（初期サイズ=最小サイズ。_center で minsize を設定）
+        # v1.6.0: サイズ変更可。v1.6.2: 初期サイズより小さくもできる（下限 DIALOG_MIN_SIZE）
         self.resizable(True, True)
         self.transient(parent)
         self.grab_set()
@@ -211,6 +466,7 @@ class AccountDialog(tk.Toplevel):
         self._size_store = size_store
         self._size_key = "account_edit" if self._is_edit else "account_add"
         self._min_size = None
+        self._natural_size = None
         self._registered_ids = set(registered_ids or [])
         self._fetching = False
         self._history_rows = []  # [(user_id, display_name, last_received)]
@@ -251,9 +507,13 @@ class AccountDialog(tk.Toplevel):
 
     def _build_ui(self):
         pad = {"padx": 8, "pady": 3}
+        # v1.6.2: 中身はスクロール枠へ。OK/キャンセルは枠の外の下端に置き、小さくしても隠れない
+        self._body = ScrollableFrame(self)
+        self._body.pack(fill="both", expand=True)
+        body = self._body.inner
 
         if not self._is_edit:
-            frm_hist = ttk.LabelFrame(self, text="受信履歴（未登録のアカウント）")
+            frm_hist = ttk.LabelFrame(body, text="受信履歴（未登録のアカウント）")
             frm_hist.pack(fill="both", expand=True, padx=10, pady=(10, 4))
 
             # v1.6.0: 名前検索（入力のたびに絞り込み。空欄で全件）
@@ -261,11 +521,14 @@ class AccountDialog(tk.Toplevel):
             row_search.pack(side="top", fill="x", padx=6, pady=(6, 0))
             ttk.Label(row_search, text="名前で検索:").pack(side="left")
             self.var_search = tk.StringVar()
-            self.ent_search = ttk.Entry(row_search, textvariable=self.var_search, width=28)
-            self.ent_search.pack(side="left", fill="x", expand=True, padx=(4, 8))
+            # v1.6.2: 件数・注記を先に右端へパックし、長い注記（選択を解除しました）が出たときは
+            # 検索欄の方を縮める（注記が見切れたり、中身の幅が広がって横スクロールが出たりしない）。
+            # 検索欄は横いっぱいに広がるので、希望幅（width）を小さくしても通常の見た目は同じ
+            self.ent_search = ttk.Entry(row_search, textvariable=self.var_search, width=12)
             self._search_count = tk.StringVar(value="")
             self.lbl_search_count = ttk.Label(row_search, textvariable=self._search_count)
-            self.lbl_search_count.pack(side="left")
+            self.lbl_search_count.pack(side="right")
+            self.ent_search.pack(side="left", fill="x", expand=True, padx=(4, 8))
             ttk.Label(frm_hist,
                       text="※ 表示名の一部、または userId の先頭（4文字以上）で探せます。"
                            "ひらがな/カタカナ・全角/半角・大文字/小文字は区別しません。"
@@ -294,7 +557,7 @@ class AccountDialog(tk.Toplevel):
             self.ent_search.bind("<Return>", self._on_search_enter)
             self.ent_search.bind("<KP_Enter>", self._on_search_enter)
 
-            row_fetch = ttk.Frame(self)
+            row_fetch = ttk.Frame(body)
             row_fetch.pack(fill="x", padx=12, pady=(2, 0))
             self._btn_fetch = ttk.Button(row_fetch, text="友だち一覧から取得",
                                          command=self._fetch_followers)
@@ -306,12 +569,12 @@ class AccountDialog(tk.Toplevel):
             self._lbl_no_history = None
             if not self._history_rows:
                 self._lbl_no_history = ttk.Label(
-                    self, text="※ 受信履歴がありません。相手から画像/メッセージを受信するか、\n"
+                    body, text="※ 受信履歴がありません。相手から画像/メッセージを受信するか、\n"
                                "　「友だち一覧から取得」をお試しください。",
                     foreground="#c62828", justify="left")
                 self._lbl_no_history.pack(padx=12, anchor="w")
 
-        frm = ttk.LabelFrame(self, text="アカウント設定")
+        frm = ttk.LabelFrame(body, text="アカウント設定")
         frm.pack(fill="x", padx=10, pady=4)
 
         # v1.3.0: 配置順は 保存先 → 部数 → 返信文 → プリンター・印刷ON/OFF
@@ -341,7 +604,7 @@ class AccountDialog(tk.Toplevel):
             row=5, column=1, columnspan=2, sticky="w", **pad)
         frm.columnconfigure(1, weight=1)
 
-        frm2 = ttk.LabelFrame(self, text="定型文返信メッセージ（空欄 = 返信しない）")
+        frm2 = ttk.LabelFrame(body, text="定型文返信メッセージ（空欄 = 返信しない）")
         # v1.6.0: 追加時は広げた分を候補一覧へ、編集時（一覧なし）は返信文欄へ回す
         if self._is_edit:
             frm2.pack(fill="both", expand=True, padx=10, pady=4)
@@ -352,7 +615,7 @@ class AccountDialog(tk.Toplevel):
         self.txt_reply.insert("1.0", self._reply_initial or "")
 
         # v1.3.0: アカウント毎プリンター設定
-        frm3 = ttk.LabelFrame(self, text="印刷")
+        frm3 = ttk.LabelFrame(body, text="印刷")
         frm3.pack(fill="x", padx=10, pady=4)
 
         ttk.Label(frm3, text="プリンター1:").grid(row=0, column=0, sticky="e", **pad)
@@ -382,7 +645,9 @@ class AccountDialog(tk.Toplevel):
         frm3.columnconfigure(1, weight=1)
 
         bf = ttk.Frame(self)
-        bf.pack(pady=(6, 10))
+        # 下端に固定（パックの順番を本体より前にして、窓が小さくても先に場所を取る）
+        bf.pack(side="bottom", pady=(6, 10), before=self._body)
+        self._button_bar = bf
         ttk.Button(bf, text="OK", width=10, command=self._on_ok).pack(side="left", padx=8)
         ttk.Button(bf, text="キャンセル", width=10, command=self.destroy).pack(side="left", padx=8)
 
@@ -591,6 +856,7 @@ class AccountDialog(tk.Toplevel):
         self._populate_history()
         if self._history_rows and self._lbl_no_history is not None:
             self._lbl_no_history.pack_forget()
+        self.after_idle(self._body.relayout)  # 中身の高さが変わったのでスクロール範囲を合わせる
 
         note = f"友だち {len(resolved)}名 を一覧へ反映しました"
         if capped:
@@ -645,11 +911,15 @@ class AccountDialog(tk.Toplevel):
 
     def _center(self):
         self.update_idletasks()
-        min_w = max(self.winfo_reqwidth(), 560)
-        min_h = self.winfo_reqheight()
-        # v1.6.0: 設定欄・OK/キャンセルが見切れないよう、中身の自然な大きさを最小サイズにする
-        self._min_size = (min_w, min_h)
-        self.minsize(min_w, min_h)
+        self._body.fit_request()
+        self.update_idletasks()
+        # 既定（初期）サイズ = 中身の自然な大きさ（v1.6.0 と同じ）
+        nat_w = max(self.winfo_reqwidth(), 560)
+        nat_h = self.winfo_reqheight()
+        self._natural_size = (nat_w, nat_h)
+        # v1.6.2: 下限は小さな固定値。収まらない中身はスクロール、OK/キャンセルは常に見える
+        self._min_size = DIALOG_MIN_SIZE
+        self.minsize(*DIALOG_MIN_SIZE)
         # v1.6.0: 前回閉じたときのサイズで開く（位置は従来どおり親の中央）
         saved = None
         if self._size_store is not None:
@@ -657,16 +927,21 @@ class AccountDialog(tk.Toplevel):
                 saved = self._size_store.get_window_size(self._size_key)
             except Exception:
                 saved = None
+        # v1.6.2: 作業領域（タスクバーを除く画面）に収める。表示倍率 125%/150% の
+        # ノートPCでは既定サイズが画面より高く、OK/キャンセルが画面外へ出ていた
+        work = _work_area(self)
         w, h = routing.normalize_window_size(
-            saved, (min_w, min_h), (min_w, min_h),
-            (self.winfo_screenwidth(), self.winfo_screenheight()))
+            saved, (nat_w, nat_h), DIALOG_MIN_SIZE,
+            routing.client_size_limit(work, WINDOW_FRAME_RESERVE))
         x = self.master.winfo_rootx() + (self.master.winfo_width() - w) // 2
         y = self.master.winfo_rooty() + (self.master.winfo_height() - h) // 2
-        self.geometry(f"{w}x{h}+{max(x, 0)}+{max(y, 0)}")
+        x, y = routing.clamp_window_position(
+            x, y, w + WINDOW_FRAME_RESERVE[0], h + WINDOW_FRAME_RESERVE[1], work)
+        self.geometry(f"{w}x{h}+{x}+{y}")
         self._opened_size = (w, h)
 
     def _remember_size(self):
-        """閉じる直前のサイズを記憶（通常表示・最小以上のときだけ。最大化/非表示は記憶しない）。"""
+        """閉じる直前のサイズを記憶（通常表示・下限以上のときだけ。最大化/非表示は記憶しない）。"""
         if self._size_store is None or self._min_size is None:
             return
         try:
@@ -708,9 +983,10 @@ class LinePrintReceiver:
         self._version = _read_version()
         self.root.title(f"LINE Print Receiver v{self._version}")
         self.root.geometry("%dx%d" % MAIN_WINDOW_SIZE)
-        # v1.6.0: サイズ変更可。広げた分は登録アカウント一覧・ログへ（初期サイズ=最小サイズ）
+        # v1.6.0: サイズ変更可。広げた分は登録アカウント一覧・ログへ
+        # v1.6.2: 初期サイズより小さくもできる（下限 MAIN_MIN_SIZE。収まらない中身はスクロール）
         self.root.resizable(True, True)
-        self.root.minsize(*MAIN_WINDOW_SIZE)
+        self.root.minsize(*MAIN_MIN_SIZE)
 
         style = ttk.Style()
         try:
@@ -767,6 +1043,10 @@ class LinePrintReceiver:
         # 受信スレッドの _save_config からも読まれるため、変更時は辞書ごと差し替える（in-place 変更しない）
         self.window_sizes: dict = {}
         self._main_opened_size = None     # 起動時に開いたサイズ（未変更なら記憶しない）
+        self._main_work_area = None       # 起動時の作業領域（初回表示で画面内へ収める用）
+        self._main_first_map_done = False
+        # 起動時の大きさが反映される前の Configure（中身の幅を測るときに出る）を記憶しないための印
+        self._main_size_ready = False
         self._config_load_failed = False  # config.json が読めなかった（壊れている）
         self._saved_window_sizes = {}     # 最後に読み書きした window_sizes（変化時だけ保存する判定用）
 
@@ -803,12 +1083,22 @@ class LinePrintReceiver:
         self._load_config()
         self._build_ui()
         # v1.6.0: 前回の通常表示サイズで開く（位置は従来どおり OS 任せ）
+        # v1.6.2: 作業領域（タスクバーを除く画面）に収める。表示倍率 125%/150% のノートPCでは
+        # 既定の高さ 760 が画面より高く、下端（つまみ・ボタン）が画面外に出て変更できなかった
+        self._main_work_area = _work_area(self.root)
+        default = MAIN_WINDOW_SIZE
+        if "main" not in self.window_sizes:
+            # v1.6.2: 記憶サイズが無いとき、タブの中身の幅が初期幅に収まらなければ（フォント差・
+            # 文字サイズ拡大）その分だけ広げ、何も触っていない状態で横スクロールバーを出さない
+            default = (max(MAIN_WINDOW_SIZE[0], self._natural_main_width()), MAIN_WINDOW_SIZE[1])
         w, h = routing.normalize_window_size(
-            self.window_sizes.get("main"), MAIN_WINDOW_SIZE, MAIN_WINDOW_SIZE,
-            (self.root.winfo_screenwidth(), self.root.winfo_screenheight()))
+            self.window_sizes.get("main"), default, MAIN_MIN_SIZE,
+            routing.client_size_limit(self._main_work_area, WINDOW_FRAME_RESERVE))
         self.root.geometry(f"{w}x{h}")
         self._main_opened_size = (w, h)
+        self.root.after_idle(self._mark_main_size_ready)  # 上の geometry の反映後に立つ
         self.root.bind("<Configure>", self._on_root_configure, add="+")
+        self.root.bind("<Map>", self._on_root_first_map, add="+")
 
     # -----------------------------------------------------------------------
     # UI構築
@@ -816,6 +1106,8 @@ class LinePrintReceiver:
     def _build_ui(self):
         notebook = ttk.Notebook(self.root)
         notebook.pack(fill="both", expand=True, padx=6, pady=(6, 0))
+        self._notebook = notebook
+        self._scroll_frames = []   # v1.6.2: 小さくしたときスクロールで中身へ届くタブ
 
         self._build_tab_line(notebook)
         self._build_tab_accounts(notebook)
@@ -825,9 +1117,26 @@ class LinePrintReceiver:
         self._build_bottom_bar()
 
     # --- タブ1: LINE API設定 ---
+    def _natural_main_width(self) -> int:
+        """全タブの中身が横スクロールなしで収まるメイン画面の幅（窓の中身の幅）。"""
+        try:
+            self.root.update_idletasks()
+            for frame in self._scroll_frames:
+                frame.canvas.configure(width=frame.inner.winfo_reqwidth())
+            self.root.update_idletasks()
+            return int(self.root.winfo_reqwidth())
+        except tk.TclError:
+            return MAIN_WINDOW_SIZE[0]
+
+    def _add_scroll_tab(self, nb, text):
+        """v1.6.2: スクロール枠のタブを追加して、中身を置く枠を返す。"""
+        frame = ScrollableFrame(nb)
+        nb.add(frame, text=text)
+        self._scroll_frames.append(frame)
+        return frame.inner
+
     def _build_tab_line(self, nb):
-        tab = ttk.Frame(nb)
-        nb.add(tab, text=" LINE API設定 ")
+        tab = self._add_scroll_tab(nb, " LINE API設定 ")
 
         frm = ttk.LabelFrame(tab, text="Messaging API")
         frm.pack(fill="x", padx=8, pady=(8, 4))
@@ -882,8 +1191,7 @@ class LinePrintReceiver:
 
     # --- タブ2: アカウント設定 ---
     def _build_tab_accounts(self, nb):
-        tab = ttk.Frame(nb)
-        nb.add(tab, text=" アカウント設定 ")
+        tab = self._add_scroll_tab(nb, " アカウント設定 ")
 
         btn_frame = ttk.Frame(tab)
         btn_frame.pack(fill="x", padx=8, pady=(8, 2))
@@ -924,8 +1232,7 @@ class LinePrintReceiver:
 
     # --- タブ3: 全体設定 ---
     def _build_tab_general(self, nb):
-        tab = ttk.Frame(nb)
-        nb.add(tab, text=" 全体設定 ")
+        tab = self._add_scroll_tab(nb, " 全体設定 ")
 
         # v1.3.0: 未登録アカウント設定として1つの流れに統合
         # （上から: 保存先 → 印刷部数 → 返信文 → 印刷項目）
@@ -1009,8 +1316,7 @@ class LinePrintReceiver:
 
     # --- タブ4: 営業時間 ---
     def _build_tab_hours(self, nb):
-        tab = ttk.Frame(nb)
-        nb.add(tab, text=" 営業時間 ")
+        tab = self._add_scroll_tab(nb, " 営業時間 ")
 
         ttk.Label(tab, text="営業時間外に届いた画像は「印刷・保存」だけ即実行し、\n"
                             "定型文返信は翌営業日（営業時間開始後）にまとめて送信します。",
@@ -1079,9 +1385,10 @@ class LinePrintReceiver:
         # -- ステータスバー --
         # （表示は「更新を確認」ボタンと自動起動チェックのみ。技術用語は出さない）
         bar = ttk.Frame(self.root)
-        bar.pack(fill="x", padx=6, pady=4)
+        # v1.6.2: 窓を小さくしても隠れないよう下端に固定（パック順をタブより前にして先に場所を取る）
+        bar.pack(side="bottom", fill="x", padx=6, pady=4, before=self._notebook)
 
-        ttk.Label(bar, textvariable=self.var_status).pack(side="left", padx=4)
+        lbl_status = ttk.Label(bar, textvariable=self.var_status)
 
         self.btn_check_update_manual = ttk.Button(
             bar, text="更新を確認", command=self._manual_check_update)
@@ -1091,6 +1398,8 @@ class LinePrintReceiver:
         ttk.Checkbutton(bar, text="Windows起動時に自動起動",
                         variable=self.var_startup,
                         command=self._on_startup_toggled).pack(side="right", padx=(0, 12))
+        # 状態の文字は最後にパック（幅が足りないときはボタンより先に文字が切れる）
+        lbl_status.pack(side="left", padx=4)
 
     def _on_startup_toggled(self):
         """スタートアップ登録チェックボックスの切り替え"""
@@ -1347,6 +1656,9 @@ class LinePrintReceiver:
         new[key] = entry
         self.window_sizes = new
 
+    def _mark_main_size_ready(self):
+        self._main_size_ready = True
+
     def _record_main_size(self):
         """メイン画面が通常表示のときだけ現在サイズを記憶（最大化・最小化・トレイ格納中は記憶しない）。"""
         try:
@@ -1355,8 +1667,12 @@ class LinePrintReceiver:
             w, h = self.root.winfo_width(), self.root.winfo_height()
         except tk.TclError:
             return
-        if not routing.should_record_window_size(state, viewable, w, h, MAIN_WINDOW_SIZE):
+        if not routing.should_record_window_size(state, viewable, w, h, MAIN_MIN_SIZE):
             return
+        if not self._main_size_ready:
+            if (w, h) != self._main_opened_size:
+                return  # 起動時の大きさが反映される前の途中経過（v1.6.2）
+            self._main_size_ready = True
         if (w, h) == self._main_opened_size and "main" not in self.window_sizes:
             return  # 起動時の大きさのまま（一度も変えていない）なら記憶しない
         self.remember_window_size("main", w, h)
@@ -1364,6 +1680,36 @@ class LinePrintReceiver:
     def _on_root_configure(self, event):
         if event.widget is self.root:
             self._record_main_size()
+
+    def _on_root_first_map(self, event):
+        """初めて画面に出たとき（通常起動、または --autostart 後にトレイから開いたとき）1回だけ、
+        窓の下端・右端が作業領域からはみ出していれば内側へ動かす（v1.6.2）。"""
+        if event.widget is not self.root or self._main_first_map_done:
+            return
+        self._main_first_map_done = True
+        self.root.after_idle(self._keep_main_on_screen)
+
+    def _keep_main_on_screen(self):
+        work = self._main_work_area
+        if work is None:
+            return
+        try:
+            if self.root.state() != "normal":
+                return
+            fx, fy = self.root.winfo_x(), self.root.winfo_y()
+            cx, cy = self.root.winfo_rootx(), self.root.winfo_rooty()
+            w, h = self.root.winfo_width(), self.root.winfo_height()
+        except tk.TclError:
+            return
+        side = max(cx - fx, 0)
+        outer_w = w + 2 * side
+        outer_h = h + max(cy - fy, 0) + side
+        nx, ny = routing.clamp_window_position(fx, fy, outer_w, outer_h, work)
+        if (nx, ny) != (fx, fy):
+            try:
+                self.root.geometry(f"+{nx}+{ny}")
+            except tk.TclError:
+                pass
 
     def _save_if_window_sizes_changed(self):
         """サイズだけが変わったときの保存。config.json が読めなかった起動では書かない

@@ -1564,5 +1564,105 @@ class TestWindowSize(unittest.TestCase):
         self.assertTrue(f("normal", True, 900, 800, None))
 
 
+# ===========================================================================
+# v1.6.2 小さいサイズへの縮小・画面に収める・スクロールバー判定（X1-X12）
+# ===========================================================================
+class TestWindowFit(unittest.TestCase):
+    D = (680, 760)       # 既定（初期サイズ）
+    MIN = (400, 250)     # v1.6.2 の小さな下限（値そのものは app 側の定数）
+
+    def n(self, value, limit=(1904, 1040)):
+        return routing.normalize_window_size(value, self.D, self.MIN, limit)
+
+    def test_X1_small_saved_size_restored(self):
+        """初期サイズより小さい記憶値も、そのまま復元する（v1.6.1 までは初期サイズへ戻っていた）"""
+        self.assertEqual(self.n({"width": 450, "height": 300}), (450, 300))
+        self.assertEqual(self.n({"width": 400, "height": 250}), (400, 250))
+
+    def test_X2_below_new_minimum_raised(self):
+        self.assertEqual(self.n({"width": 399, "height": 249}), self.MIN)
+        self.assertEqual(self.n({"width": 1, "height": 1}), self.MIN)
+
+    def test_X3_old_config_values_kept(self):
+        """v1.6.0/1.6.1 が書いた値（初期サイズ以上）はそのまま読める"""
+        self.assertEqual(self.n({"width": 680, "height": 760}), (680, 760))
+        self.assertEqual(self.n({"width": 900, "height": 1000}), (900, 1000))
+
+    def test_X4_default_shrinks_to_small_screen(self):
+        """表示倍率 125%/150% のノートPC（作業領域が初期サイズより小さい）でも画面に収める"""
+        # 1366x768 @125% → 論理 1093x614、タスクバー 40・枠の余白を引いた残り
+        self.assertEqual(self.n(None, limit=(1077, 534)), (680, 534))
+        # 1366x768 @150% → 論理 911x512
+        self.assertEqual(self.n(None, limit=(895, 432)), (680, 432))
+        self.assertEqual(self.n({"width": 900, "height": 1000}, limit=(895, 432)), (895, 432))
+
+    def test_X5_limit_smaller_than_minimum_keeps_minimum(self):
+        self.assertEqual(self.n(None, limit=(300, 200)), self.MIN)
+
+    def test_X6_sanitize_work_area_valid(self):
+        f = routing.sanitize_work_area
+        self.assertEqual(f((0, 0, 1920, 1040), (1920, 1080)), (0, 0, 1920, 1040))
+        # 左側タスクバー
+        self.assertEqual(f((60, 0, 1920, 1080), (1920, 1080)), (60, 0, 1920, 1080))
+        # 上側タスクバー
+        self.assertEqual(f((0, 40, 1093, 614), (1093, 614)), (0, 40, 1093, 614))
+
+    def test_X7_sanitize_work_area_clamped_to_screen(self):
+        """作業領域が Tk の画面より大きく返る（倍率の扱いが食い違う）場合は画面内に収める"""
+        f = routing.sanitize_work_area
+        self.assertEqual(f((0, 0, 1366, 728), (1093, 614)), (0, 0, 1093, 614))
+
+    def test_X8_sanitize_work_area_invalid_falls_back_to_screen(self):
+        f = routing.sanitize_work_area
+        for bad in (None, (), (0, 0, 0, 0), (10, 10, 5, 5), ("0", 0, 100, 100),
+                    (0, 0, float("nan"), 100), (0, 0, 50, 50), [0, 0], 5):
+            self.assertEqual(f(bad, (1366, 768)), (0, 0, 1366, 768), repr(bad))
+        self.assertIsNone(f(None, None))
+        self.assertIsNone(f(None, (0, 0)))
+
+    def test_X9_client_limit(self):
+        f = routing.client_size_limit
+        self.assertEqual(f((0, 0, 1093, 574), (16, 40)), (1077, 534))
+        self.assertEqual(f((60, 0, 1920, 1080), (16, 40)), (1844, 1040))
+        self.assertIsNone(f(None, (16, 40)))
+        self.assertEqual(f((0, 0, 10, 10), (16, 40)), (1, 1))   # 異常に小さくても 0 以下にしない
+
+    def test_X10_clamp_position_inside_work_area(self):
+        f = routing.clamp_window_position
+        work = (0, 0, 1093, 574)
+        self.assertEqual(f(100, 50, 696, 500, work), (100, 50))        # 収まっていればそのまま
+        self.assertEqual(f(100, 200, 696, 500, work), (100, 74))       # 下にはみ出す → 上へ
+        self.assertEqual(f(600, 50, 696, 500, work), (397, 50))        # 右にはみ出す → 左へ
+        self.assertEqual(f(-50, -30, 696, 500, work), (0, 0))          # 左上にはみ出す
+        # 窓が作業領域より大きい → 左上（タイトルバー）を見える位置へ
+        self.assertEqual(f(100, 100, 2000, 2000, work), (0, 0))
+        self.assertEqual(f(10, 10, 300, 200, (60, 40, 1920, 1080)), (60, 40))
+
+    def test_X11_clamp_position_unknown_work_area(self):
+        f = routing.clamp_window_position
+        self.assertEqual(f(100, 200, 696, 500, None), (100, 200))
+        self.assertEqual(f(-5, -7, 696, 500, None), (0, 0))
+
+    def test_X12_scrollbars_needed(self):
+        f = routing.scrollbars_needed   # (枠の幅, 高さ, 中身の幅, 高さ, 縦バー幅, 横バー高さ) → (縦, 横)
+        # 出さない（過剰に出ない）
+        self.assertEqual(f(680, 700, 680, 700, 17, 17), (False, False))   # ぴったり
+        self.assertEqual(f(900, 900, 680, 700, 17, 17), (False, False))   # 余裕
+        self.assertEqual(f(680, 700, 600, 700, 17, 17), (False, False))
+        self.assertEqual(f(680, 700, 680, 10, 17, 17), (False, False))
+        self.assertEqual(f(680, 700, 1, 1, 17, 17), (False, False))
+        # 出す（不足を見逃さない）
+        self.assertEqual(f(680, 699, 600, 700, 17, 17), (True, False))    # 1px 足りない
+        self.assertEqual(f(679, 700, 680, 600, 17, 17), (False, True))
+        self.assertEqual(f(400, 300, 680, 700, 17, 17), (True, True))
+        # 縦バーを出した分だけ幅が足りなくなる → 横も必要
+        self.assertEqual(f(680, 600, 670, 700, 17, 17), (True, True))
+        # 横バーを出した分だけ高さが足りなくなる → 縦も必要
+        self.assertEqual(f(600, 690, 700, 680, 17, 17), (True, True))
+        # 異常値でも例外にしない
+        self.assertEqual(f(0, 0, 680, 700, 17, 17), (False, False))
+        self.assertEqual(f(None, 700, 680, 700, 17, 17), (False, False))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

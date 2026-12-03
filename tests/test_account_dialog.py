@@ -248,7 +248,7 @@ class TestResize(DialogTestBase):
         dlg = self.make()
         dlg.update()
         w0, h0 = dlg.winfo_width(), dlg.winfo_height()
-        self.assertEqual(dlg.minsize(), (w0, h0))
+        self.assertEqual(dlg.minsize(), M.DIALOG_MIN_SIZE)   # v1.6.2: 小さな下限
         self.assertEqual(dlg.resizable(), (True, True))
         tree_h0 = dlg.tree_hist.winfo_height()
         tree_w0 = dlg.tree_hist.winfo_width()
@@ -256,11 +256,293 @@ class TestResize(DialogTestBase):
         dlg.update()
         self.assertGreater(dlg.tree_hist.winfo_height(), tree_h0 + 250)
         self.assertGreater(dlg.tree_hist.winfo_width(), tree_w0 + 250)
-        # 縮めようとしても最小サイズで止まり、OK ボタンが窓内に収まる
-        dlg.geometry("200x200")
+        # 下限未満へは縮まない
+        dlg.geometry("50x50")
         dlg.update()
-        self.assertGreaterEqual(dlg.winfo_height(), h0)
-        self.assertGreaterEqual(dlg.winfo_width(), w0)
+        self.assertEqual((dlg.winfo_width(), dlg.winfo_height()), M.DIALOG_MIN_SIZE)
+
+
+def _visible_rows(widget, container):
+    """widget の縦方向が container の表示範囲に収まり、横方向も一部は見えているか。"""
+    widget.update_idletasks()
+    wx, wy = widget.winfo_rootx(), widget.winfo_rooty()
+    cx, cy = container.winfo_rootx(), container.winfo_rooty()
+    return (wy >= cy and wy + widget.winfo_height() <= cy + container.winfo_height()
+            and wx < cx + container.winfo_width() and wx + widget.winfo_width() > cx
+            and widget.winfo_ismapped())
+
+
+def _inside(widget, container):
+    """widget が container の表示範囲に完全に収まっているか（画面座標で比較）。"""
+    widget.update_idletasks()
+    wx, wy = widget.winfo_rootx(), widget.winfo_rooty()
+    cx, cy = container.winfo_rootx(), container.winfo_rooty()
+    return (wx >= cx and wy >= cy
+            and wx + widget.winfo_width() <= cx + container.winfo_width()
+            and wy + widget.winfo_height() <= cy + container.winfo_height()
+            and widget.winfo_ismapped())
+
+
+class TestDialogShrink(DialogTestBase):
+    """v1.6.2 ダイアログを初期サイズより小さくしても OK/キャンセルは押せ、他はスクロールで届く"""
+
+    def _buttons(self, dlg):
+        return [w for w in dlg._button_bar.winfo_children() if w.winfo_class() == "TButton"]
+
+    def test_natural_size_has_no_scrollbar(self):
+        for acc in (None, {"user_id": UID_A, "display_name": "x"}):
+            dlg = M.AccountDialog(self.root, senders(), {UID_R}, account=acc)
+            dlg.update()
+            self.assertFalse(dlg._body.vsb.winfo_ismapped(), repr(acc))
+            self.assertFalse(dlg._body.hsb.winfo_ismapped(), repr(acc))
+            # 既定サイズ（中身の自然な大きさ）は従来どおり
+            self.assertEqual((dlg.winfo_width(), dlg.winfo_height()), dlg._natural_size)
+            dlg.destroy()
+
+    def test_small_dialog_keeps_ok_cancel_visible(self):
+        for acc in (None, {"user_id": UID_A, "display_name": "x"}):
+            dlg = M.AccountDialog(self.root, senders(), {UID_R}, account=acc)
+            dlg.update()
+            dlg.geometry("%dx%d" % M.DIALOG_MIN_SIZE)
+            dlg.update()
+            buttons = self._buttons(dlg)
+            self.assertEqual([b.cget("text") for b in buttons], ["OK", "キャンセル"])
+            for b in buttons:
+                self.assertTrue(_inside(b, dlg), b.cget("text"))
+            self.assertTrue(dlg._body.vsb.winfo_ismapped())
+            dlg.destroy()
+
+    def test_scroll_reaches_bottom_settings(self):
+        dlg = self.make()
+        dlg.geometry("%dx%d" % M.DIALOG_MIN_SIZE)
+        dlg.update()
+        target = dlg.combo_acc_printer_2
+        self.assertFalse(_visible_rows(target, dlg._body.canvas))
+        dlg._body.canvas.yview_moveto(1.0)
+        dlg.update()
+        self.assertTrue(_visible_rows(target, dlg._body.canvas))
+
+    def test_focus_scrolls_into_view(self):
+        """Tab キーで画面外の欄へ移ったら、その欄が見える位置までスクロールする"""
+        dlg = self.make()
+        dlg.geometry("%dx%d" % M.DIALOG_MIN_SIZE)
+        dlg.update()
+        self.assertFalse(_visible_rows(dlg.combo_acc_printer_2, dlg._body.canvas))
+        dlg.combo_acc_printer_2.focus_force()
+        dlg.update()
+        self.assertTrue(_visible_rows(dlg.combo_acc_printer_2, dlg._body.canvas))
+        # 上の欄へ戻ったら上へスクロールして戻る
+        dlg.ent_search.focus_force()
+        dlg.update()
+        self.assertTrue(_visible_rows(dlg.ent_search, dlg._body.canvas))
+
+    def test_selection_and_ok_still_work_when_small(self):
+        """小さくしても取り違え防止（一覧の選択 = userId 欄）と OK の登録は変わらない"""
+        dlg = self.make()
+        dlg.geometry("%dx%d" % M.DIALOG_MIN_SIZE)
+        dlg.update()
+        self.type_search(dlg, "田中")
+        self.assertEqual(self.visible(dlg), [UID_C])
+        dlg._on_search_enter()
+        self.assertEqual(dlg.var_user_id.get(), UID_C)
+        dlg._on_ok()
+        self.assertEqual(dlg.result["user_id"], UID_C)
+        self.assertEqual(dlg.result["display_name"], "田中")
+
+    def test_wheel_scrolls_body_but_not_inside_text(self):
+        dlg = self.make()
+        dlg.geometry("%dx%d" % M.DIALOG_MIN_SIZE)
+        dlg.update()
+        canvas = dlg._body.canvas
+        self.assertEqual(canvas.yview()[0], 0.0)
+        frame = dlg.combo_acc_printer.master   # 中身の枠（Text/Treeview 以外）
+        M._on_scroll_wheel(_Ev(frame, -120))
+        dlg.update()
+        self.assertGreater(canvas.yview()[0], 0.0)
+        top = canvas.yview()[0]
+        M._on_scroll_wheel(_Ev(dlg.txt_reply, -120))   # 返信文の中ではその欄が自分でスクロールする
+        M._on_scroll_wheel(_Ev(dlg.tree_hist, -120))
+        dlg.update()
+        self.assertEqual(canvas.yview()[0], top)
+
+    def test_wheel_does_nothing_when_fits(self):
+        dlg = self.make()
+        dlg.update()
+        M._on_scroll_wheel(_Ev(dlg.combo_acc_printer.master, -120))
+        dlg.update()
+        self.assertEqual(dlg._body.canvas.yview()[0], 0.0)
+
+
+def _wheel_on(widget, notches=1, delta=-120, shift=False):
+    """実部品へ Tk の配送経路（bindtags: 部品→クラス→toplevel→all）でホイールを送る。"""
+    widget.update()
+    px = widget.winfo_rootx() + widget.winfo_width() // 2
+    py = widget.winfo_rooty() + widget.winfo_height() // 2
+    seq = "<Shift-MouseWheel>" if shift else "<MouseWheel>"
+    for _ in range(notches):
+        widget.event_generate(seq, delta=delta, rootx=px, rooty=py,
+                              x=widget.winfo_width() // 2, y=widget.winfo_height() // 2)
+        widget.update()
+
+
+class TestWheelDoesNotChangeValues(DialogTestBase):
+    """B1: スクロール中にポインタの下へ来たプリンター欄・部数欄の値がホイールで変わらない"""
+
+    def test_dialog_combobox_and_spinbox_unchanged(self):
+        dlg = self.make()
+        dlg.combo_acc_printer.configure(values=[M.GLOBAL_PRINTER_LABEL, "PrinterA", "PrinterB"])
+        dlg.combo_acc_printer_2.configure(values=[M.NO_PRINTER_LABEL, "PrinterA", "PrinterB"])
+        dlg.geometry("560x320")
+        dlg.update()
+        spin = [w for w in dlg.combo_acc_printer.master.master.winfo_children()
+                if w.winfo_class() == "TLabelframe"]
+        spin_copies = None
+        for frame in spin:
+            for w in frame.winfo_children():
+                if w.winfo_class() == "TSpinbox":
+                    spin_copies = w
+        self.assertIsNotNone(spin_copies)
+        dlg.var_copies.set(2)
+        for target in (spin_copies, dlg.combo_acc_printer, dlg.combo_acc_printer_2):
+            for delta in (-120, 120):
+                dlg._body.see(target)
+                dlg.update()
+                before_y = dlg._body.canvas.yview()[0]
+                _wheel_on(target, notches=3, delta=delta)
+                _wheel_on(target, notches=2, delta=delta, shift=True)
+                self.assertEqual(dlg.var_copies.get(), 2)
+                self.assertEqual(dlg.combo_acc_printer.get(), M.GLOBAL_PRINTER_LABEL)
+                self.assertEqual(dlg.combo_acc_printer_2.get(), M.NO_PRINTER_LABEL)
+        # 値を変えない代わりに枠はスクロールする（上向きでも下向きでも少なくとも一方は動く）
+        dlg._body.canvas.yview_moveto(0)
+        dlg._body.see(dlg.combo_acc_printer)
+        dlg.update()
+        y0 = dlg._body.canvas.yview()[0]
+        _wheel_on(dlg.combo_acc_printer, notches=2, delta=120)
+        self.assertLess(dlg._body.canvas.yview()[0], y0)
+
+    def test_main_general_tab_values_unchanged(self):
+        # Windows の Tk はホイールをポインタ下の窓へ配送するので、テスト用の窓を重ねない
+        self.root.withdraw()
+        tmp = tempfile.mkdtemp(prefix="lpr_wheel_test_")
+        orig = M._app_dir
+        M._app_dir = lambda: tmp
+        try:
+            app = M.LinePrintReceiver(autostart=False)
+            try:
+                app.root.geometry("680x300")
+                app._notebook.select(2)
+                app.root.update()
+                app.combo_printer.configure(values=["PrinterA", "PrinterB", "PrinterC"])
+                app.var_printer.set("PrinterB")
+                app.var_default_copies.set(3)
+                app.var_cooldown_min.set(5)
+                app.var_merge_wait.set(120)
+                frame = app._scroll_frames[2]
+                spins = []
+
+                def walk(w):
+                    for c in w.winfo_children():
+                        if c.winfo_class() == "TSpinbox":
+                            spins.append(c)
+                        walk(c)
+                walk(frame.inner)
+                self.assertEqual(len(spins), 3)    # 部数・返信間隔・まとめ待ち
+                # テストでは Tk が2つあり tk.Variable が別の Tk に属するため、部品の値で確かめる
+                app.combo_printer.set("PrinterB")
+                for sp, v in zip(spins, ("3", "5", "120")):
+                    sp.set(v)
+                expect = ["PrinterB", "3", "5", "120"]
+                for target in [app.combo_printer] + spins:
+                    for delta in (-120, 120):
+                        frame.see(target)
+                        app.root.update()
+                        _wheel_on(target, notches=3, delta=delta)
+                        _wheel_on(target, notches=1, delta=delta, shift=True)
+                        got = [app.combo_printer.get()] + [sp.get() for sp in spins]
+                        self.assertEqual(got, expect)
+            finally:
+                app.root.destroy()
+        finally:
+            M._app_dir = orig
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_dropdown_list_still_scrolls(self):
+        """ドロップダウン表示中の一覧（Listbox クラス）のホイール動作は変えない"""
+        root = self.root
+        self.assertIn("<MouseWheel>", root.bind_class("Listbox"))
+        dlg = self.make()
+        self.assertIn("_on_value_widget_wheel", root.bind_class("TCombobox", "<MouseWheel>"))
+        self.assertIn("_on_value_widget_wheel", root.bind_class("TSpinbox", "<MouseWheel>"))
+        self.assertNotIn("ttk::combobox::Scroll", root.bind_class("TCombobox", "<MouseWheel>"))
+        self.assertNotIn("ttk::spinbox::MouseWheel", root.bind_class("TSpinbox", "<MouseWheel>"))
+        # 実際にドロップダウンを開き、一覧の上でホイール → 一覧がスクロールし、値は変わらない
+        cb = dlg.combo_acc_printer
+        cb.configure(values=[M.GLOBAL_PRINTER_LABEL] + ["Printer%02d" % i for i in range(40)])
+        cb.set(M.GLOBAL_PRINTER_LABEL)
+        dlg.update()
+        root.tk.call("ttk::combobox::Post", cb._w)
+        dlg.update()
+        lb = cb._w + ".popdown.f.l"
+        def top_of(view):
+            return float(view.split()[0] if isinstance(view, str) else view[0])
+        y0 = top_of(root.tk.call(lb, "yview"))
+        lx = int(root.tk.call("winfo", "rootx", lb)) + 20
+        ly = int(root.tk.call("winfo", "rooty", lb)) + 20
+        for _ in range(3):
+            root.tk.call("event", "generate", lb, "<MouseWheel>", "-delta", -120,
+                         "-rootx", lx, "-rooty", ly, "-x", 20, "-y", 20)
+            dlg.update()
+        self.assertGreater(top_of(root.tk.call(lb, "yview")), y0)
+        self.assertEqual(cb.get(), M.GLOBAL_PRINTER_LABEL)
+        root.tk.call("ttk::combobox::Unpost", cb._w)
+        dlg.update()
+        dlg.destroy()
+
+
+class TestContentResize(DialogTestBase):
+    """N1: 中身の希望サイズが後から変わってもスクロール範囲を合わせ直す。注記は見切れない"""
+
+    def test_selection_note_visible_without_scrollbar(self):
+        dlg = self.make()
+        self.select(dlg, UID_A)
+        self.type_search(dlg, "田中")
+        self.assertIn("選択を解除しました", dlg._search_count.get())
+        dlg.update()
+        lbl = dlg.lbl_search_count
+        self.assertEqual(lbl.winfo_width(), lbl.winfo_reqwidth())   # 注記が切れていない
+        self.assertTrue(_inside(lbl, dlg._body.canvas))
+        self.assertFalse(dlg._body.hsb.winfo_ismapped())
+        # 窓を少し動かしても（大きさを変えても）横バーは出ない
+        dlg.geometry("%dx%d" % (dlg._natural_size[0], dlg._natural_size[1] + 10))
+        dlg.update()
+        self.assertFalse(dlg._body.hsb.winfo_ismapped())
+
+    def test_relayout_follows_content_change(self):
+        dlg = self.make()
+        body = dlg._body
+        self.assertEqual(body._need, (False, False))
+        extra = tk.Frame(body.inner, width=2000, height=10)   # 中身の希望幅だけが増える
+        extra.pack()
+        deadline = time.time() + 3
+        while time.time() < deadline and body._need[1] is False:
+            dlg.update()
+            time.sleep(0.05)
+        self.assertTrue(body._need[1])
+        extra.destroy()
+        deadline = time.time() + 3
+        while time.time() < deadline and body._need[1] is True:
+            dlg.update()
+            time.sleep(0.05)
+        self.assertFalse(body._need[1])
+
+
+class _Ev:
+    def __init__(self, widget, delta, state=0):
+        self.widget = widget
+        self.delta = delta
+        self.state = state
+        self.x_root = self.y_root = None   # 指定なし = event.widget を使う
 
 
 
@@ -291,7 +573,7 @@ class TestDialogSizeMemory(DialogTestBase):
         acc = {"user_id": UID_A, "display_name": "x"} if edit else None
         dlg = M.AccountDialog(self.root, senders(), {UID_R}, account=acc)
         dlg.update()
-        size = dlg._min_size
+        size = dlg._natural_size
         dlg.destroy()
         return size
 
@@ -336,21 +618,55 @@ class TestDialogSizeMemory(DialogTestBase):
                 ("x", (mw, mh)),
                 ({"width": "900", "height": 900}, (mw, mh)),
                 ({"width": 0, "height": -5}, (mw, mh)),
-                ({"width": 1, "height": 1}, (mw, mh)),
+                ({"width": 1, "height": 1}, M.DIALOG_MIN_SIZE),   # v1.6.2: 下限へ
                 ({"width": 99999, "height": 99999}, None)):
             store = _Store({"account_add": bad})
             dlg = M.AccountDialog(self.root, senders(), {UID_R}, size_store=store)
             dlg.update()
-            self.assertEqual(dlg.minsize(), (mw, mh))
+            self.assertEqual(dlg.minsize(), M.DIALOG_MIN_SIZE)
             g = dlg.geometry().split("+")[0]
             got = tuple(int(v) for v in g.split("x"))
             if expect is None:   # 画面より大きい値 → 画面内（Windows が作業領域へさらに縮めることがある）
                 self.assertLessEqual(got[0], max(mw, sw))
                 self.assertLessEqual(got[1], max(mh, sh))
-                self.assertGreaterEqual(got, (mw, mh))
+                self.assertGreaterEqual(got, M.DIALOG_MIN_SIZE)
             else:
                 self.assertEqual(got, expect, repr(bad))
             dlg.destroy()
+
+    def test_small_size_remembered_and_restored(self):
+        """v1.6.2: 初期サイズより小さくしたサイズも記憶し、次に開いたときそのまま復元する"""
+        mw, mh = self._natural()
+        small = (M.DIALOG_MIN_SIZE[0] + 20, M.DIALOG_MIN_SIZE[1] + 30)
+        self.assertLess(small, (mw, mh))
+        store = _Store()
+        dlg = M.AccountDialog(self.root, senders(), {UID_R}, size_store=store)
+        dlg.update()
+        dlg.geometry("%dx%d" % small)
+        dlg.update()
+        dlg.destroy()
+        self.assertEqual(store.remembered[-1], ("account_add",) + small)
+        dlg = M.AccountDialog(self.root, senders(), {UID_R}, size_store=store)
+        dlg.update()
+        self.assertEqual((dlg.winfo_width(), dlg.winfo_height()), small)
+        dlg.destroy()
+
+    def test_default_fits_small_work_area(self):
+        """表示倍率で作業領域が狭い PC でも、既定サイズを画面内に収めて OK が画面外へ出ない"""
+        orig = M._work_area
+        M._work_area = lambda _w: (0, 0, 1093, 574)    # 1366x768 @125% 相当（タスクバー除く）
+        try:
+            dlg = M.AccountDialog(self.root, senders(), {UID_R})
+            dlg.update()
+            limit_h = 574 - M.WINDOW_FRAME_RESERVE[1]
+            self.assertLessEqual(dlg.winfo_height(), limit_h)
+            self.assertLessEqual(dlg.winfo_y() + dlg.winfo_height(), 574)
+            self.assertGreaterEqual(dlg.winfo_y(), 0)
+            for b in dlg._button_bar.winfo_children():
+                self.assertTrue(_inside(b, dlg))
+            dlg.destroy()
+        finally:
+            M._work_area = orig
 
     def test_maximized_not_remembered(self):
         store = _Store()
@@ -375,7 +691,7 @@ class TestDialogSizeMemory(DialogTestBase):
         dlg = M.AccountDialog(self.root, {}, set(), account={"user_id": UID_A})
         dlg.update()
         w0, h0 = dlg.winfo_width(), dlg.winfo_height()
-        self.assertEqual(dlg.minsize(), (w0, h0))
+        self.assertEqual(dlg.minsize(), M.DIALOG_MIN_SIZE)
         t0 = dlg.txt_reply.winfo_height()
         dlg.geometry(f"{w0 + 200}x{h0 + 200}")
         dlg.update()
@@ -427,8 +743,121 @@ class TestMainWindowSize(unittest.TestCase):
         self.write_cfg(self.OLD_CFG)
         app = self.make()
         self.assertEqual(self.size(app), M.MAIN_WINDOW_SIZE)
-        self.assertEqual(app.root.minsize(), M.MAIN_WINDOW_SIZE)
+        self.assertEqual(app.root.minsize(), M.MAIN_MIN_SIZE)   # v1.6.2: 小さな下限
         self.assertEqual(app.window_sizes, {})
+
+    def test_v160_config_size_restored(self):
+        """v1.6.0/1.6.1 が書いた window_sizes（初期サイズ以上）をそのまま読む"""
+        self.write_cfg(dict(self.OLD_CFG, window_sizes={"main": {"width": 700, "height": 800}}))
+        app = self.make()
+        self.assertEqual(self.size(app), (700, 800))
+
+    def test_small_size_saved_and_restored(self):
+        self.write_cfg(self.OLD_CFG)
+        app = self.make()
+        small = (M.MAIN_MIN_SIZE[0] + 10, M.MAIN_MIN_SIZE[1] + 20)
+        app.root.geometry("%dx%d" % small)
+        app.root.update()
+        app._tray_icon = object()
+        app._minimize_to_tray()
+        cfg = self.read_cfg()
+        self.assertEqual(cfg["window_sizes"]["main"], {"width": small[0], "height": small[1]})
+        self.assertEqual(cfg["accounts"][0]["user_id"], UID_A)   # 他の設定は失わない
+        self.assertEqual(cfg["channel_secret"], "s")
+        app._tray_icon = None
+        app.root.destroy()
+        self.apps.remove(app)
+        app2 = self.make()
+        self.assertEqual(self.size(app2), small)
+
+    def test_small_main_keeps_bottom_bar_and_scrolls_to_start_button(self):
+        app = self.make()
+        app.root.geometry("%dx%d" % M.MAIN_MIN_SIZE)
+        app.root.update()
+        self.assertEqual(self.size(app), M.MAIN_MIN_SIZE)
+        # 下部の「更新を確認」・自動起動チェックは常に見える
+        self.assertTrue(_inside(app.btn_check_update_manual, app.root))
+        # 5つのタブ見出しがすべて押せる幅
+        nb = app._notebook
+        self.assertEqual(len(nb.tabs()), 5)
+        seen = set()
+        for x in range(0, nb.winfo_width(), 4):
+            hit = nb.tk.call(nb._w, "identify", "tab", x, 10)
+            if hit != "":
+                seen.add(int(hit))
+        self.assertEqual(seen, {0, 1, 2, 3, 4})
+        # 受信の「起動」ボタンはスクロールで届く
+        nb.select(0)
+        app.root.update()
+        frame = app._scroll_frames[0]
+        self.assertTrue(frame.vsb.winfo_ismapped())
+        self.assertFalse(_inside(app.btn_server_start, frame.canvas))
+        frame.see(app.btn_server_start)       # Tab キーで移ったときと同じ処理
+        app.root.update()
+        self.assertTrue(_inside(app.btn_server_start, frame.canvas))
+        frame.canvas.yview_moveto(0)
+        app.root.update()
+        M._on_scroll_wheel(_Ev(app.btn_server_start.master.master, -120 * 3))   # ホイールでも下へ動く
+        app.root.update()
+        self.assertGreater(frame.canvas.yview()[0], 0.0)
+
+    def test_default_size_has_no_scrollbars(self):
+        """初期サイズでは従来の見た目のまま（スクロールバーを出さない）"""
+        app = self.make()
+        nb = app._notebook
+        for i, frame in enumerate(app._scroll_frames):
+            nb.select(frame)
+            app.root.update()
+            self.assertFalse(frame.vsb.winfo_ismapped(), i)
+            self.assertFalse(frame.hsb.winfo_ismapped(), i)
+
+    def test_default_fits_small_work_area(self):
+        """1366x768 で表示倍率 150% 相当（論理 911x512）でも初期サイズを画面内に収める"""
+        orig = M._work_area
+        M._work_area = lambda _w: (0, 0, 911, 472)
+        try:
+            app = self.make()
+            w, h = self.size(app)
+            self.assertEqual(w, M.MAIN_WINDOW_SIZE[0])
+            self.assertEqual(h, 472 - M.WINDOW_FRAME_RESERVE[1])
+            self.assertLessEqual(app.root.winfo_y() + h, 472)
+            self.assertTrue(_inside(app.btn_check_update_manual, app.root))
+            # 起動直後の大きさのまま終了しても記憶しない（画面に合わせて縮めた値を固定しない）
+            app._quit_app()
+            self.apps.remove(app)
+            self.assertNotIn("main", self.read_cfg().get("window_sizes", {}))
+        finally:
+            M._work_area = orig
+
+    def test_default_width_grows_to_fit_contents(self):
+        """N2: 記憶サイズが無いとき、中身の幅が初期幅に収まらなければ窓幅を広げて横バーを出さない
+        （Windows のフォント差・文字サイズ拡大を、初期幅を狭めることで再現する）"""
+        orig = M.MAIN_WINDOW_SIZE
+        M.MAIN_WINDOW_SIZE = (500, 760)
+        try:
+            app = self.make()
+            self.assertGreater(app.root.winfo_width(), 500)
+            for frame in app._scroll_frames:
+                app._notebook.select(frame)
+                app.root.update()
+                self.assertFalse(frame.hsb.winfo_ismapped())
+            # 記憶サイズがあるときはその大きさを優先（勝手に広げない）
+            app.root.destroy()
+            self.apps.remove(app)
+            self.write_cfg(dict(self.OLD_CFG, window_sizes={"main": {"width": 450, "height": 500}}))
+            app = self.make()
+            self.assertEqual(self.size(app), (450, 500))
+        finally:
+            M.MAIN_WINDOW_SIZE = orig
+
+    def test_default_width_unchanged_when_contents_fit(self):
+        app = self.make()
+        self.assertEqual(self.size(app), M.MAIN_WINDOW_SIZE)
+
+    def test_autostart_hidden_still_hidden(self):
+        """--autostart（トレイ常駐）起動は従来どおり非表示のまま"""
+        app = self.make(autostart=True)
+        self.assertEqual(app.root.state(), "withdrawn")
 
     def test_no_config_opens_default_size_and_writes_nothing_on_tray(self):
         app = self.make()
@@ -524,8 +953,8 @@ class TestMainWindowSize(unittest.TestCase):
 
     def test_main_grow_goes_to_lists(self):
         app = self.make()
-        nb = app.tree_accounts.master.master.master
-        nb.select(app.tree_accounts.master.master)
+        nb = app._notebook
+        nb.select(1)
         app.root.update()
         h0 = app.tree_accounts.winfo_height()
         w0 = app.tree_accounts.winfo_width()
@@ -533,9 +962,9 @@ class TestMainWindowSize(unittest.TestCase):
         app.root.update()
         self.assertGreater(app.tree_accounts.winfo_height(), h0 + 250)
         self.assertGreater(app.tree_accounts.winfo_width(), w0 + 300)
-        app.root.geometry("100x100")    # 最小未満へは縮まない
+        app.root.geometry("50x50")      # v1.6.2: 小さな下限までは縮む。それ未満へは縮まない
         app.root.update()
-        self.assertEqual(self.size(app), M.MAIN_WINDOW_SIZE)
+        self.assertEqual(self.size(app), M.MAIN_MIN_SIZE)
 
 
 if __name__ == "__main__":
