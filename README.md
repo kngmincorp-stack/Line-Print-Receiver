@@ -41,13 +41,16 @@ Cloudflare Worker 中継方式（ngrok等の追加ソフト不要）。中継サ
 2. 「チャネル基本設定」→ Channel Secret を控える
 3. 「Messaging API設定」→ Channel Access Token（長期）を発行
 4. 「Webhookの利用」を **ON**、「応答メッセージ」は OFF 推奨
-5. **中継サーバーへ Channel Secret を投入**（1コマンド・初回のみ）:
-   ```
-   cd /d D:\temp\line-print-relay
-   npx wrangler secret put LINE_CHANNEL_SECRET
-   （プロンプトに Channel Secret を貼り付けて Enter）
-   ```
-   ※ 未投入の間はアプリのログに「中継サーバーの初期設定が未完了です」と表示されます
+5. 中継サーバー側の作業は**不要**です（v1.6.1〜。中継サーバー v3 以降）。
+   アプリに Channel Secret と Channel Access Token を入れて「起動」すると、初回に
+   中継サーバーへこのLINEアカウントを自動で登録し（ログ「中継サーバーにこのLINEアカウントを
+   登録しました」）、そのまま受信を始めます。店舗（LINE公式アカウント）が増えても同じです
+   - 登録時に中継サーバーが LINE に問い合わせて、Access Token と Channel Secret が同じ
+     アカウントのものか確かめます。違う場合は登録されず、ログに理由（どちらを確認するか）が出ます
+   - Channel Secret を再発行したら、すぐにアプリへ新しい値を入れて「起動」し直してください
+     （再発行してからアプリに入れるまでの間に届いた画像は受け取れません）
+   - 最初の店舗（中継サーバーの `LINE_CHANNEL_SECRET` に投入済みのアカウント）は従来どおりの経路で
+     動きます。登録は行いません
 
 ## アカウント（送信者）毎の振り分け登録
 
@@ -165,8 +168,36 @@ LINE Official Account Manager の応答設定で「チャット」がONの場合
 
 ## 中継サーバー（relay/）の運用
 
-- Worker名 `line-print-relay` / ストレージ: Durable Object（SQLite、単一インスタンス）
+- Worker名 `line-print-relay` / ストレージ: Durable Object（SQLite）
   イベント**7日間**・診断1時間で自動掃除。強整合（受信直後のポーリングで即時取得）
+- 複数LINE公式アカウント対応（v3。アプリ v1.6.1〜が自動登録を使う）:
+  - レガシーチャネル（`LINE_CHANNEL_SECRET` のアカウント）: キュー `idFromName("queue")`。v2 と同じ経路
+  - 登録チャネル: 同じ DO（`idFromName("queue")`）の `ch_events` / `ch_diag` テーブルに Bot User ID の
+    `channel` 列付きで保存し、読み書きは必ず `WHERE channel = ?`（値は認証結果からのみ決まる）。
+    レジストリも同じ DO の `channels` テーブル
+  - DO を店舗毎に分けない理由: 3秒ポーリングを受ける DO は休止できず、稼働時間が
+    約6,000 GB-s/日/インスタンス（13時間×128MB）かかる。店舗毎に分けると無料枠 13,000 GB-s/日を
+    3店舗目で超え、既存店舗を含む全店舗の受信が 9:00 JST（UTC 0時）まで止まるため
+  - **無料枠の目安（店舗数の上限）**: 1店舗の営業時間内ポーリングは約15,600回/日（13時間÷3秒）+
+    時間外約660回。Workers 要求と DO 要求の無料枠はそれぞれ 100,000回/日なので、**5〜6店舗が上限**
+    （超えると全店舗の受信が止まる）。それ以上は有料プラン（Workers Paid）か、ポーリング間隔の見直しが必要
+  - `POST /register {secret, accessToken}`: LINE `GET /v2/bot/info` で Bot User ID を得て（Token の確認）、
+    LINE `POST /v2/bot/channel/webhook/test` で LINE に `/webhook?probe=<nonce>` へ署名付きテスト要求を
+    送らせ、その署名を登録候補の Secret で検証できたときだけ登録を確定する（古い/誤った Secret による
+    上書きで受信が止まる事故を防ぐ）。同じアカウントの再登録は上書き。上限 50 アカウント（超過は 507）。
+    Access Token は保存しない。LINE の Webhook テストは 1 アカウント 60 回/時の上限あり
+    （アプリは登録を連打しない）
+  - `/poll` `/ack` `/diag`: Bearer が `LINE_CHANNEL_SECRET` と一致 → レガシー。それ以外は sha256 で
+    レジストリを照合。`/webhook`: `LINE_CHANNEL_SECRET` で検証 → だめなら `destination` の登録 Secret
+  - レジストリ参照は Worker 内キャッシュ（5分。不明な Bearer は10秒）で抑える。Secret 再登録後、
+    旧 Secret でも最大5分は poll できる場合がある。webhook はキャッシュの Secret で検証に失敗すると
+    必ずレジストリを引き直すので、新 Secret の webhook は取りこぼさない
+  - 確認要求の宛先は `wrangler.toml` の `[vars] PUBLIC_ORIGIN`（この Worker の公開 URL）から作る。
+    未設定・不正なら `/register` は 503（登録しない）。レガシー経路は影響を受けない
+  - テスト: `node --test relay/test/validate.test.mjs`（形式判定・分類）、
+    `relay/test/e2e_local.py`（wrangler dev --local + 模擬 LINE。手順はファイル冒頭）、
+    `relay/test/e2e_fault_local.py`（登録チャネル側の障害がレガシーへ波及しないこと・PUBLIC_ORIGIN 未設定時）
+  - 登録の削除機能は無い（使わなくなった店舗も上限 50 に数える）。必要なら Cloudflare の DO を直接操作
 - 注意: 画像本体はLINE側に「一定期間後に自動削除・期間は非保証」（公式）。
   イベントが7日残っていても、PCを長期間停止した後は画像を取得できない場合があります
   （その場合はログに「画像の保存期限が切れている可能性があります（受信: X日前）」と表示）
@@ -174,8 +205,12 @@ LINE Official Account Manager の応答設定で「チャット」がONの場合
 - デプロイ: `relay\deploy.bat`（wranglerが日本語パスでクラッシュするため
   `D:\temp\line-print-relay` へコピーしてから `npx wrangler deploy` を実行）
 - 認証: `/poll`・`/ack`・`/diag` は `Bearer <channel_secret>`。認証なしで到達できるのは
-  LINE署名必須の `/webhook` のみ。秘密はコード・リポジトリに一切置かない
-  （`wrangler secret put LINE_CHANNEL_SECRET` のみ）
+  LINE署名必須の `/webhook` と、LINE で Token と Secret を確かめる `/register` のみ。
+  未認証の要求で起きるストレージ操作は読み取りだけ。秘密はコード・リポジトリに一切置かない
+  （`wrangler secret put LINE_CHANNEL_SECRET` と、登録された各アカウントの Secret はレジストリ DO 内）
+- **デプロイ順**: Worker（v3）を先にデプロイしてからアプリ v1.6.1 を配る。旧 Worker のままだと
+  新しい店舗のアプリは「中継サーバーが複数アカウントの自動登録に未対応です」と表示する
+  （既存店舗は Worker・アプリの新旧どちらの組み合わせでも従来どおり動く）
 - 診断: `GET /diag` で /webhook への到達記録（署名成否・イベント種別・宛先Bot等。
   PIIなし・TTL 1時間）を新しい順に最大20件確認できる（障害切り分け用）
 - 中継URLの変更: `config.json` の `relay_url` で上書き可能

@@ -10,6 +10,12 @@ compatibility_date = "2026-07-01"
 # 単一DOインスタンス + SQLite に全面移行（KVバインディングは撤去済み。
 # KVネームスペース 3a1d3c7c708e42afad678c743ea59c19 自体は未削除・未参照）
 
+# v3: /register の確認要求（LINE の Webhook テスト）の宛先 origin。秘密ではない。
+# 未設定・不正だと /register は 503 で登録しない（レガシー経路には影響しない）。
+# ローカル検査では .dev.vars の PUBLIC_ORIGIN=http://127.0.0.1:8787 で上書きする
+[vars]
+PUBLIC_ORIGIN = "https://line-print-relay.omotenashi-ph.workers.dev"
+
 [[durable_objects.bindings]]
 name = "RELAY_QUEUE"
 class_name = "RelayQueue"

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import json
 import threading
+import time
 import tempfile
 import urllib.request
 import urllib.error
@@ -1881,7 +1882,8 @@ class LinePrintReceiver:
         # ポーリング開始
         self._poll_thread = threading.Thread(
             target=self._poll_worker,
-            args=(relay_url, secret, self._poll_stop), daemon=True)
+            args=(relay_url, secret, self._poll_stop),
+            kwargs={"token": token}, daemon=True)
         self._poll_thread.start()
 
         self._receiving = True
@@ -1955,23 +1957,87 @@ class LinePrintReceiver:
     # -----------------------------------------------------------------------
     # 中継サーバー ポーリング
     # -----------------------------------------------------------------------
-    def _poll_worker(self, relay_url: str, secret: str, stop_event: threading.Event):
+    # 認証失敗が続いている間の確認間隔（中継の無料枠を守る。登録直後の猶予中は通常間隔）
+    AUTH_FAIL_POLL_SEC = 30
+
+    def _register_relay_channel(self, relay_url: str, secret: str, token: str,
+                                recovery, now: float, stop_event=None) -> bool:
+        """中継サーバーへこのLINEアカウントを自動登録（v1.6.1）。成功なら True（すぐ再ポーリング）。
+
+        ログの抑制: 一時失敗は1回目と以後5回毎、恒久的な拒否は毎回（30分に1回まで）。
+        Secret / Token はログに出さない。
+        /register は最大45秒かかり、その間に受信停止（→再起動）され得る。戻った時点で
+        stop_event が立っていたら、結果に関係なくログも記録もせず False を返す
+        （旧スレッドのログが新しい受信のログと混ざらないように）。
+        """
+        def _stopped():
+            return stop_event is not None and stop_event.is_set()
+
+        try:
+            res = relay_client.register_channel(relay_url, secret, token, ssl_ctx=_ssl_ctx)
+        except relay_client.RelayRegisterError as e:
+            if _stopped():
+                return False
+            recovery.record(e.reason, now)
+            msg = {
+                "token_invalid": "中継サーバーへの登録に失敗しました: Channel Access Token が"
+                                 "LINEに拒否されました。LINE Developers の値を貼り直して「起動」し直してください。",
+                "secret_mismatch": "中継サーバーへの登録に失敗しました: Channel Secret がこのLINE"
+                                   "アカウント（Channel Access Token のアカウント）のものと一致しません。"
+                                   "LINE Developers の「チャネル基本設定」の値を貼り直して「起動」し直してください。",
+                "bad_format": "中継サーバーへの登録に失敗しました: Channel Secret / Channel Access Token "
+                              "の形式が正しくありません（前後の空白や貼り間違いを確認してください）。",
+                "registry_full": "中継サーバーの登録数が上限に達しています。管理者へ連絡してください。",
+                "unsupported": "中継サーバーが複数アカウントの自動登録に未対応です"
+                               "（中継サーバーの更新が必要です。管理者へ連絡してください）。",
+            }.get(e.reason, "中継サーバーへの登録に失敗しました。管理者へ連絡してください。")
+            self._log_safe(msg)
+            return False
+        except Exception:
+            if _stopped():
+                return False
+            recovery.record("transient", now)
+            n = recovery.transient_count
+            if n == 1 or n % 5 == 0:
+                self._log_safe("中継サーバーへのアカウント登録を完了できませんでした"
+                               "（通信またはLINE側の一時的な問題。自動で再試行します）。")
+            return False
+        if _stopped():
+            return False
+        if res.get("legacy"):
+            # 共通設定のチャネルなのに poll が 401 → 通常起きない（設定の食い違い）
+            recovery.record("legacy", now)
+            self._log_safe("中継サーバーの認証に失敗しました（共通設定のアカウント）。管理者へ連絡してください。")
+            return False
+        recovery.record("ok", now)
+        self._log_safe("中継サーバーにこのLINEアカウントを登録しました（受信を開始します）。")
+        return True
+
+    def _poll_worker(self, relay_url: str, secret: str, stop_event: threading.Event,
+                     token: str = ""):
         """中継サーバーをポーリング → 各イベントを処理 → 処理完了後にACK。
 
         間隔は営業時間連動（v1.3.3）: 営業時間内=3秒 / 時間外・祝日休業=60秒。
         毎周期で再計算するため、営業開始後の最初の周期から3秒間隔に自動復帰する
         （中継Durable Objectの稼働時間を無料枠内に抑えるため）。
         連続エラーは初回 + 20回毎のみログ（Cloud Printer の 10060 対策と同様の抑制）。
+
+        v1.6.1: 認証失敗（401/503）は、このLINEアカウントが中継サーバーに未登録のことが多い
+        （中継は複数アカウント対応・自己登録方式）。token があれば自動で /register し、
+        成功したらすぐ再ポーリングする。判断は relay_client.AuthRecovery（連打しない）。
         """
         err_streak = 0
         last_interval = routing.POLL_INTERVAL_OPEN_SEC
+        recovery = relay_client.AuthRecovery()
         while not stop_event.is_set():
+            auth_failing = False
             try:
                 data = relay_client.poll_events(
                     relay_url, secret, timeout=10, ssl_ctx=_ssl_ctx)
                 if err_streak >= 1:
                     self._log_safe("中継サーバーへの接続が回復しました。")
                 err_streak = 0
+                recovery.on_poll_ok()
 
                 events = relay_client.parse_poll_response(data)
                 if events:
@@ -2000,14 +2066,34 @@ class LinePrintReceiver:
                         except Exception as e:
                             # ACK失敗 → 次回再取得されるが処理済みdedupで二重印刷はしない
                             self._log_safe(f"処理済み通知(ACK)に失敗（次回再試行）: {e}")
-            except relay_client.RelayAuthError:
-                err_streak += 1
-                if err_streak == 1 or err_streak % 20 == 0:
-                    self._log_safe("中継サーバーの認証に失敗しました。Channel Secret が正しいか確認してください。")
-            except relay_client.RelayUnavailableError:
-                err_streak += 1
-                if err_streak == 1 or err_streak % 20 == 0:
-                    self._log_safe("中継サーバーの初期設定が未完了です（管理者へ連絡してください）。")
+            except (relay_client.RelayAuthError, relay_client.RelayUnavailableError) as e:
+                now = time.monotonic()
+                if token and recovery.should_register(now):
+                    if stop_event.is_set():
+                        break
+                    registered = self._register_relay_channel(
+                        relay_url, secret, token, recovery, now, stop_event=stop_event)
+                    if stop_event.is_set():
+                        break      # 登録待ちの間に停止された → 何もせず抜ける
+                    if registered:
+                        err_streak = 0
+                        continue   # 登録できた → 待たずに再ポーリング
+                    auth_failing = True
+                elif recovery.in_grace(now):
+                    pass   # 登録直後: 中継側キャッシュの追随待ち（最大10秒程度）。静かに再試行
+                else:
+                    auth_failing = True
+                    err_streak += 1
+                    if err_streak == 1 or err_streak % 20 == 0:
+                        if isinstance(e, relay_client.RelayUnavailableError) and not token:
+                            self._log_safe("中継サーバーの初期設定が未完了です（管理者へ連絡してください）。")
+                        elif recovery.last_result in ("ok", "legacy"):
+                            self._log_safe("中継サーバーの認証に失敗しています（登録は済んでいます）。"
+                                           "Channel Secret が最新か確認してください。")
+                        elif recovery.last_result is None:
+                            self._log_safe("中継サーバーの認証に失敗しました。"
+                                           "Channel Access Token を入力して「起動」し直してください。")
+                        # 登録失敗中は _register_relay_channel が理由を案内済み（重ねて出さない）
             except Exception as e:
                 err_streak += 1
                 if err_streak == 1 or err_streak % 20 == 0:
@@ -2026,7 +2112,11 @@ class LinePrintReceiver:
                 else:
                     self._log_safe(f"営業時間になったため受信確認を{interval}秒間隔に戻しました")
                 last_interval = interval
-            stop_event.wait(interval)
+            if auth_failing:
+                # 認証が通らない間は間隔を空ける（イベントは中継に残るので消えない）
+                stop_event.wait(max(interval, self.AUTH_FAIL_POLL_SEC))
+            else:
+                stop_event.wait(interval)
         self._log_safe("中継ポーリングを停止しました。")
 
     # -----------------------------------------------------------------------
